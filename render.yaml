@@ -3,10 +3,42 @@ services:
     name: trapwire
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers
+    healthCheckPath: /healthz
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: TRAPWIRE_ENV
+        value: production
+      - key: TRAPWIRE_LAB_MODE
+        value: "0"
+      - key: TRAPWIRE_HW
+        value: "off"
+      - key: TRAPWIRE_COOKIE_SECURE
+        value: "true"
       - key: STANDALONE_ATTACKER
         value: "false"
-
+      - key: TRAPWIRE_SECRET
+        sync: false
+      - key: TRAPWIRE_HASH_SALT
+        sync: false
+      - key: TRAPWIRE_MFA_KEY
+        sync: false
+      - key: TRAPWIRE_CORS_ORIGINS
+        sync: false
+      - key: TRAPWIRE_TRUSTED_PROXIES
+        sync: false
+      - key: TRAPWIRE_BOOTSTRAP_TOKEN
+        sync: false
+      - key: MYSQL_HOST
+        sync: false
+      - key: MYSQL_PORT
+        sync: false
+      - key: MYSQL_USER
+        sync: false
+      - key: MYSQL_PASSWORD
+        sync: false
+      - key: MYSQL_DATABASE
+        sync: false
+      - key: MYSQL_SSL_CA
+        sync: false

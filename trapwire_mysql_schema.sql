@@ -1,9 +1,9 @@
 -- ===================================================================
--- TRAPWIRE — MySQL Database Schema
--- Digital Personal Data Protection (DPDP) Act, 2023 Compliance &
--- Intrusion Deception Architecture
--- Note: Schema only — no hardcoded/dummy records are seeded here.
--- To optionally load synthetic demo records, run: python seed_sample_data.py
+-- TRAPWIRE — MySQL Database Schema (Hardened Production Build)
+-- Digital Personal Data Protection (DPDP) Act, 2023 & CERT-In Support
+-- Note: Schema only — zero default credentials or dummy records seeded.
+-- Provision operators via: python -m app.provision_admin
+-- Optional synthetic demo records: python seed_sample_data.py
 -- ===================================================================
 
 CREATE DATABASE IF NOT EXISTS `trapwire_db`
@@ -47,13 +47,19 @@ CREATE TABLE IF NOT EXISTS `incidents` (
   `detected_at` DOUBLE,
   `status` VARCHAR(32),
   `stage` VARCHAR(32),
-  `ack_number` VARCHAR(64)
+  `ack_number` VARCHAR(64),
+  `severity` VARCHAR(16) DEFAULT 'high',
+  `incident_status` VARCHAR(32) DEFAULT 'OPEN',
+  `assigned_to` VARCHAR(128),
+  `notes` TEXT,
+  `authorized_by` VARCHAR(128),
+  `authorized_at` DOUBLE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 4. Canary Tracking Tokens & Phone-Home Beacons
 CREATE TABLE IF NOT EXISTS `canary_hits` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
-  `token` VARCHAR(64) NOT NULL,
+  `token` VARCHAR(96) NOT NULL,
   `ip` VARCHAR(64),
   `isp` VARCHAR(128),
   `city` VARCHAR(64),
@@ -67,7 +73,7 @@ CREATE TABLE IF NOT EXISTS `canary_hits` (
   `triggered_at` DOUBLE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 5. Auto-Submitted DPB Compliance Reports
+-- 5. Submitted Compliance Breach Reports (Pending Review / Authorized)
 CREATE TABLE IF NOT EXISTS `submitted_reports` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `incident_id` VARCHAR(32) NOT NULL,
@@ -78,16 +84,32 @@ CREATE TABLE IF NOT EXISTS `submitted_reports` (
   `attacker_ip` VARCHAR(64),
   `attacker_isp` VARCHAR(128),
   `detected_at` DOUBLE,
-  `submitted_at` DOUBLE NOT NULL
+  `submitted_at` DOUBLE NOT NULL,
+  `authorized_by` VARCHAR(128),
+  `authorization_status` VARCHAR(32) DEFAULT 'PENDING_REVIEW',
+  `filing_notes` TEXT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 6. Team Members & Administration Roles
+-- 6. Users, RBAC Roles, bcrypt Password Hashes & MFA Secrets
 CREATE TABLE IF NOT EXISTS `users` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `username` VARCHAR(64) UNIQUE,
   `name` VARCHAR(128) NOT NULL,
   `email` VARCHAR(128) NOT NULL UNIQUE,
-  `role` VARCHAR(64) DEFAULT 'Analyst',
+  `role` VARCHAR(64) DEFAULT 'Viewer',
+  `dept` VARCHAR(64) DEFAULT 'Operations',
   `status` VARCHAR(32) DEFAULT 'Active',
+  `password_hash` VARCHAR(255),
+  `mfa_enabled` TINYINT(1) DEFAULT 0,
+  `mfa_secret_enc` TEXT,
+  `recovery_hashes_json` TEXT,
+  `email_verified` TINYINT(1) DEFAULT 0,
+  `failed_attempts` INT DEFAULT 0,
+  `locked_until` DOUBLE DEFAULT 0,
+  `last_login_at` DOUBLE,
+  `password_changed_at` DOUBLE,
+  `must_rotate_password` TINYINT(1) DEFAULT 0,
+  `created_by` VARCHAR(128),
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -111,4 +133,94 @@ CREATE TABLE IF NOT EXISTS `sms_audit` (
   `message` TEXT NOT NULL,
   `status` VARCHAR(32) DEFAULT 'DISPATCHED',
   `sent_at` DOUBLE NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 9. Server-Side Revocable Sessions
+CREATE TABLE IF NOT EXISTS `sessions` (
+  `session_id_hash` VARCHAR(64) PRIMARY KEY,
+  `user_id` INT,
+  `username` VARCHAR(64),
+  `email` VARCHAR(128),
+  `role` VARCHAR(64),
+  `csrf_token` VARCHAR(128) NOT NULL,
+  `ip_address` VARCHAR(64),
+  `user_agent` VARCHAR(255),
+  `mfa_verified` TINYINT(1) DEFAULT 0,
+  `reauth_at` DOUBLE DEFAULT 0,
+  `created_at` DOUBLE NOT NULL,
+  `last_seen_at` DOUBLE NOT NULL,
+  `expires_at` DOUBLE NOT NULL,
+  `revoked_at` DOUBLE DEFAULT NULL,
+  `revoked_reason` VARCHAR(128)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 10. Single-Use Time-Limited Verification & Password Reset Tokens
+CREATE TABLE IF NOT EXISTS `security_tokens` (
+  `token_hash` VARCHAR(64) PRIMARY KEY,
+  `user_id` INT NOT NULL,
+  `purpose` VARCHAR(32) NOT NULL,
+  `created_at` DOUBLE NOT NULL,
+  `expires_at` DOUBLE NOT NULL,
+  `used_at` DOUBLE DEFAULT NULL,
+  `requested_ip` VARCHAR(64)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 11. Security & Compliance Audit Logs
+CREATE TABLE IF NOT EXISTS `audit_logs` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `correlation_id` VARCHAR(64),
+  `actor_username` VARCHAR(64),
+  `actor_role` VARCHAR(64),
+  `event_type` VARCHAR(64) NOT NULL,
+  `severity` VARCHAR(16) DEFAULT 'info',
+  `target` VARCHAR(128),
+  `outcome` VARCHAR(32) NOT NULL,
+  `ip_address` VARCHAR(64),
+  `details_json` TEXT,
+  `created_at` DOUBLE NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 12. Canary Token Registry (CSPRNG + TTL + Revocation)
+CREATE TABLE IF NOT EXISTS `canary_tokens` (
+  `token` VARCHAR(96) PRIMARY KEY,
+  `created_by` VARCHAR(128),
+  `purpose` VARCHAR(128),
+  `created_at` DOUBLE NOT NULL,
+  `expires_at` DOUBLE NOT NULL,
+  `revoked_at` DOUBLE DEFAULT NULL,
+  `hit_count` INT DEFAULT 0,
+  `last_hit_at` DOUBLE DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 13. Rate-Limit Violation Telemetry
+CREATE TABLE IF NOT EXISTS `rate_limit_events` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `bucket` VARCHAR(64) NOT NULL,
+  `client_key` VARCHAR(128) NOT NULL,
+  `ip_address` VARCHAR(64),
+  `endpoint` VARCHAR(128),
+  `created_at` DOUBLE NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 14. DPDP Data Principal Rights & Governance Requests
+CREATE TABLE IF NOT EXISTS `privacy_requests` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `request_id` VARCHAR(32) UNIQUE,
+  `request_type` VARCHAR(32) NOT NULL,
+  `subject_email` VARCHAR(128),
+  `subject_order_id` VARCHAR(32),
+  `status` VARCHAR(32) DEFAULT 'OPEN',
+  `details` TEXT,
+  `submitted_by` VARCHAR(128),
+  `reviewed_by` VARCHAR(128),
+  `created_at` DOUBLE NOT NULL,
+  `updated_at` DOUBLE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 15. Persistent Security & Retention Settings
+CREATE TABLE IF NOT EXISTS `system_settings` (
+  `setting_key` VARCHAR(64) PRIMARY KEY,
+  `setting_value` TEXT NOT NULL,
+  `updated_by` VARCHAR(128),
+  `updated_at` DOUBLE NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -39,11 +39,11 @@
       </div>
 
       <!-- Sound FX Toggle -->
-      <button class="atk-btn-sm" id="soundToggleBtn" onclick="toggleSoundFX()" title="Toggle Sound FX">
+      <button class="atk-btn-sm" id="soundToggleBtn" title="Toggle Sound FX">
         <span id="soundIcon">🔊</span> Audio: <b id="soundStatus">ON</b>
       </button>
 
-      <button class="atk-btn-sm atk-btn-lock" onclick="lockKaliConsole()" title="Lock Workstation">
+      <button class="atk-btn-sm atk-btn-lock js-lock-kali" title="Lock Workstation">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;">
           <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
           <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
@@ -51,7 +51,7 @@
         Lock
       </button>
 
-      <button class="atk-btn-sm atk-btn-reset" onclick="handleReset()">
+      <button class="atk-btn-sm atk-btn-reset" id="resetLabBtn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;">
           <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
           <path d="M3 3v5h5"/>
@@ -220,7 +220,7 @@
       <!-- Terminal Header -->
       <div class="terminal-header">
         <div class="terminal-controls">
-          <div class="term-dot dot-red" title="Close" onclick="lockKaliConsole()"></div>
+          <div class="term-dot dot-red js-lock-kali" title="Close"></div>
           <div class="term-dot dot-yellow" title="Minimize"></div>
           <div class="term-dot dot-green" title="Maximize"></div>
         </div>
@@ -228,7 +228,7 @@
           <span class="term-spider-icon">🕸️</span> root@kali: ~/workspace — zsh (80x24)
         </div>
         <div class="terminal-tools">
-          <button class="term-tool-btn" id="termBgToggleBtn" onclick="toggleTerminalWallpaper()" title="Toggle Spiderweb HUD Background">
+          <button class="term-tool-btn" id="termBgToggleBtn" title="Toggle Spiderweb HUD Background">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:13px;height:13px;"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
             HUD Wallpaper
           </button>
@@ -415,11 +415,11 @@
   </footer>
 
   <!-- Simulation Configuration -->
-  <script>
+  <script nonce="{{ csp_nonce|default('') }}">
     window.TARGET_API_BASE = ({{ target_api_base|tojson if target_api_base is defined else '""' }} || "").replace(/\/+$/, "") || window.location.origin;
     window.LOGIN_URL = {{ login_url|tojson if login_url is defined else '""' }};
-    window.TARGET_USERNAME = {{ target_username|tojson if target_username is defined else '"admin"' }};
-    window.WORDLIST = {{ wordlist|tojson if wordlist is defined else '["123456", "password", "admin123", "admin@123", "Welcome@123", "qwerty123", "Admin@2026!", "letmein123"]' }};
+    window.TARGET_USERNAME = {{ target_username|tojson if target_username is defined else '"demo_operator"' }};
+    window.WORDLIST = {{ wordlist|tojson if wordlist is defined else '["SimWord01!", "TestPhrase#02", "DecoyKey@03", "SampleCred$04"]' }};
     window.VPN_NODES = {{ vpn_nodes|tojson if vpn_nodes is defined else '[]' }};
 
     // Sound FX engine (strictly invoked on attack actions after user gesture)
@@ -558,22 +558,23 @@
     }
 
     function handleReset() {
-      if (window.confirm("Reset all threat alerts, incident records, and security audit sessions?")) {
+      if (window.confirm("Reset local isolated lab decoy database?")) {
         const base = resolveTargetBase();
-        Promise.allSettled([
-          fetch(`${base}/api/reset-demo`),
-          fetch(`${base}/lab/reset`, { method: "POST" }),
-        ]).then(() => {
-          window.location.reload();
-        });
+        fetch(`${base}/lab/reset`, { method: "POST" })
+          .finally(() => window.location.reload());
       }
     }
+
+    document.getElementById("soundToggleBtn")?.addEventListener("click", toggleSoundFX);
+    document.getElementById("termBgToggleBtn")?.addEventListener("click", toggleTerminalWallpaper);
+    document.getElementById("resetLabBtn")?.addEventListener("click", handleReset);
+    document.querySelectorAll(".js-lock-kali").forEach((el) => el.addEventListener("click", lockKaliConsole));
 
     // Focus terminal input cleanly on load
     window.addEventListener("DOMContentLoaded", () => {
       document.getElementById("termInput")?.focus();
     });
   </script>
-  <script src="/static/js/attacker_terminal.js?v={{ range(1000, 99999)|random }}"></script>
+  <script src="/static/js/attacker_terminal.js?v=sec2026"></script>
 </body>
 </html>

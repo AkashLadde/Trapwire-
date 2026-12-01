@@ -1,0 +1,81 @@
+name: TRAPWIRE Security Verification Pipeline
+
+on:
+  push:
+    branches: ["main", "security/*"]
+  pull_request:
+    branches: ["main", "security/*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret Detection (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast-and-sca:
+    name: SAST (Bandit) & Dependency Audit (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Run Bandit SAST (fail on medium/high excluding lab intentional decoys)
+        run: bandit -r app/ -x app/lab.py -ll -ii
+      - name: Run pip-audit Vulnerability Scan
+        run: |
+          mkdir -p reports
+          pip-audit -r requirements.txt -f json -o reports/pip-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pip-audit-report
+          path: reports/pip-audit.json
+
+  security-tests:
+    name: Automated Security & Regression Pytest Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Run Security Hardening Suite
+        env:
+          TRAPWIRE_ENV: test
+          TRAPWIRE_HW: off
+          TRAPWIRE_SECRET: test-ci-ephemeral-signing-secret-0123456789abcdef
+          TRAPWIRE_HASH_SALT: test-ci-ephemeral-hash-salt-0123456789
+        run: pytest -v test_hardware_triggering.py test_security_hardening.py
+
+  container-scan:
+    name: Container Build & Trivy Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t trapwire:ci-scan .
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: trapwire:ci-scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH

@@ -10,8 +10,9 @@ replaced with a salted one-way SHA-256 digest and tagged with a canary beacon.
 
 import hashlib
 import os
-import secrets
 from typing import Dict, List, Optional
+
+from app import security
 
 
 def mask_aadhaar(value: str) -> str:
@@ -62,7 +63,7 @@ def build_hashed_export(
         return []
 
     canary_link = f"{canary_url_base}/canary/{token}"
-    effective_salt = salt or os.getenv("TRAPWIRE_HASH_SALT") or token or secrets.token_hex(16)
+    effective_salt = salt or security.get_hash_salt()
 
     exported: List[Dict] = []
     for orig in source_records:

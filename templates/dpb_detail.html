@@ -2,20 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Acknowledgement {{ r.ack_number }} — Data Protection Board of India</title>
+<title>Reference {{ r.ack_number }} — TRAPWIRE Simulated DPDP Registry</title>
 <link rel="stylesheet" href="/static/css/dpb.css">
 </head>
 <body>
 <div class="gov-top-bar" style="background:#0F172A;color:#E2E8F0;font-size:0.75rem;padding:7px 40px;display:flex;justify-content:space-between;align-items:center;letter-spacing:0.02em;">
-  <span>🇮🇳 Government of India · Data Protection Board</span>
-  <span>Statutory Central Register · Section 8(6), DPDP Act, 2023</span>
+  <span>TRAPWIRE · Educational DPDP Act 2023 Breach Workflow Simulation (Not a Government Portal)</span>
+  <span>Simulated Registry · Section 8(6) Reference Workflow</span>
 </div>
 
 <header class="dpb-header">
   <div class="dpb-seal">DPB</div>
   <div>
-    <div class="dpb-title">Data Protection Board of India</div>
-    <div class="dpb-sub">Official Acknowledgement of Breach Notification</div>
+    <div class="dpb-title">DPDP Breach Notification Register (Simulated)</div>
+    <div class="dpb-sub">Internal Breach Receipt &amp; DPO Authorization Record</div>
   </div>
 </header>
 
@@ -23,38 +23,39 @@
   <a class="back-link" href="/dpb">← Back to register</a>
 
   <div class="cert">
-    <div class="cert-stamp">ACKNOWLEDGED</div>
-    <h1>Acknowledgement Receipt</h1>
-    <p class="cert-sub">This receipt confirms that the personal data breach notification described below has
-      been officially received and logged into the Central Registry under Section 8(6) of the Digital Personal Data Protection Act, 2023.</p>
+    <div class="cert-stamp">{{ r.authorization_status or 'PENDING_REVIEW' }}</div>
+    <h1>Simulated Notification Receipt</h1>
+    <p class="cert-sub">This record reflects an internal breach notification file logged in the TRAPWIRE simulated DPDP registry for authorized review.</p>
 
     <table class="cert-table">
-      <tr><th>Acknowledgement Number</th><td class="mono">{{ r.ack_number }}</td></tr>
+      <tr><th>Reference Number</th><td class="mono">{{ r.ack_number }}</td></tr>
       <tr><th>Entity (Data Fiduciary)</th><td>{{ r.company_name }}</td></tr>
       <tr><th>Incident ID</th><td class="mono">{{ r.incident_id }}</td></tr>
       <tr><th>Report Stage</th><td>{{ r.stage|upper }}</td></tr>
-      <tr><th>Received At</th><td><span class="ts" data-ts="{{ r.received_at }}"></span></td></tr>
+      <tr><th>Logged At</th><td><span class="ts" data-ts="{{ r.received_at }}"></span></td></tr>
       <tr><th>Reported Source IP</th><td class="mono">{{ r.attacker_ip or "N/A" }}</td></tr>
       <tr><th>Reported ISP</th><td>{{ r.attacker_isp or "N/A" }}</td></tr>
+      <tr><th>Authorization Status</th><td>{{ r.authorization_status or "PENDING_REVIEW" }}</td></tr>
+      <tr><th>Authorized By</th><td>{{ r.authorized_by or "Pending DPO / Security Lead review" }}</td></tr>
       {% if deadline %}
-      <tr><th>72-Hour Reporting Deadline</th><td><span class="ts" data-ts="{{ deadline }}"></span></td></tr>
+      <tr><th>72-Hour Target Deadline</th><td><span class="ts" data-ts="{{ deadline }}"></span></td></tr>
       {% endif %}
       <tr><th>Status</th><td><span class="pill pill-ack">{{ r.status }}</span></td></tr>
     </table>
 
     <a class="btn-dpb" href="/dpb/download/{{ r.filename }}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;display:inline-block;vertical-align:-2px;margin-right:6px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      Download Submitted Report (PDF)
+      Download Logged Report (PDF)
     </a>
   </div>
 </main>
 
-<footer class="dpb-footer">© Data Protection Board of India · Statutory Central Register under the Digital Personal Data Protection Act, 2023. All rights reserved.</footer>
+<footer class="dpb-footer">TRAPWIRE Simulated DPDP Act, 2023 Governance Portal · Educational &amp; Internal SOC Assessment Use Only.</footer>
 
-<script>
-document.querySelectorAll(".ts").forEach(el => {
+<script nonce="{{ csp_nonce|default('') }}">
+document.querySelectorAll(".ts").forEach(function (el) {
   const d = new Date(parseFloat(el.dataset.ts) * 1000);
-  el.textContent = d.toLocaleString();
+  if (!Number.isNaN(d.getTime())) el.textContent = d.toLocaleString();
 });
 </script>
 </body>

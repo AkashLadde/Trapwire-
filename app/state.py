@@ -1,18 +1,13 @@
 """
 Central runtime state for the TRAPWIRE server, backed by MySQL/SQLite persistence
-(`app/database.py`). No fake breach defaults or dummy records are seeded here.
+(`app/database.py`). Zero default credentials or dummy breach defaults live here.
 """
 
-import os
 import time
 import uuid
 from typing import Optional
 
-# Admin credentials (configurable via environment variables / .env)
-ADMIN_USERNAME = os.getenv("TRAPWIRE_ADMIN_USER", "admin")
-ADMIN_PASSWORD = os.getenv("TRAPWIRE_ADMIN_PASS", "Admin@2026!")
-
-# Failed login attempts, keyed by client IP
+# Ephemeral failed-login counter keyed by client IP (supplemented by DB lockout tracking)
 LOGIN_ATTEMPTS: dict[str, int] = {}
 
 # Alerts mirrored from DB and streamed over WebSockets

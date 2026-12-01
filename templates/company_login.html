@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token|default('') }}">
 <title>Enterprise Sign In — TRAPWIRE SOC Defender Portal</title>
 <link rel="stylesheet" href="/static/css/style.css">
 <style>
@@ -359,31 +360,31 @@
 
       <div class="login-compliance-bar">
         <span class="compliance-tag">DPDP ACT 2023</span>
-        <span class="compliance-tag">ISO/IEC 27001</span>
-        <span class="compliance-tag">SOC 2 TYPE II</span>
-        <span class="compliance-tag">CERT-IN COMPLIANT</span>
+        <span class="compliance-tag">RBAC ACCESS</span>
+        <span class="compliance-tag">PYOTP MFA</span>
+        <span class="compliance-tag">AUDIT TRAIL</span>
       </div>
     </div>
 
     <!-- RIGHT FORM PANEL -->
     <div class="login-form-side">
-      <h2 class="login-form-title">Administrator Login</h2>
-      <p class="login-form-subtitle">Authenticate with corporate credentials to access the SOC console.</p>
+      <h2 class="login-form-title" id="loginHeading">Authorized Login</h2>
+      <p class="login-form-subtitle" id="loginSubtitle">Authenticate with provisioned SOC credentials to access the Defender Console.</p>
 
       <form id="companyLoginForm">
         <div class="login-input-group">
-          <label>Admin Username</label>
+          <label for="username">Username or Email</label>
           <div class="input-with-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            <input type="text" id="username" value="admin" autocomplete="username" placeholder="Username" required>
+            <input type="text" id="username" autocomplete="username" placeholder="Username or work email" required>
           </div>
         </div>
 
         <div class="login-input-group">
-          <label>Security Password</label>
+          <label for="password">Security Password</label>
           <div class="input-with-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <input type="password" id="password" value="Admin@2026!" autocomplete="current-password" placeholder="Password" required>
+            <input type="password" id="password" autocomplete="current-password" placeholder="Password" required>
           </div>
         </div>
 
@@ -392,54 +393,141 @@
           Sign In to Defender Console
         </button>
 
-        <button type="button" class="quick-fill-btn" onclick="autofillAdmin()">
-          ⚡ Quick Admin Access (admin / Admin@2026!)
-        </button>
+        <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+          <button type="button" id="toggleResetBtn" style="background:none;border:none;color:#38BDF8;font-size:0.78rem;cursor:pointer;padding:2px 0;">
+            Forgot / Reset Password?
+          </button>
+        </div>
       </form>
+
+      <!-- Step 2: MFA Challenge Form -->
+      <form id="mfaVerifyForm" style="display:none;">
+        <div class="login-input-group">
+          <label for="mfaCodeInput">Authenticator TOTP or Recovery Code</label>
+          <div class="input-with-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <input type="text" id="mfaCodeInput" autocomplete="one-time-code" placeholder="6-digit OTP or recovery code" required>
+          </div>
+        </div>
+        <button type="submit" class="btn-submit-login" id="mfaVerifyBtn">Verify MFA &amp; Enter Console</button>
+        <button type="button" class="quick-fill-btn" id="mfaCancelBtn" style="margin-top:8px;">Back to Login</button>
+      </form>
+
+      <!-- Password Reset Panel -->
+      <div id="resetPanel" style="display:none;">
+        <form id="resetRequestForm" style="margin-bottom:14px;">
+          <div class="login-input-group">
+            <label for="resetEmailInput">Account Email</label>
+            <div class="input-with-icon">
+              <input type="email" id="resetEmailInput" placeholder="operator@company.com" style="padding-left:14px;" required>
+            </div>
+          </div>
+          <button type="submit" class="btn-submit-login">Request Single-Use Reset Token</button>
+        </form>
+        <form id="resetConfirmForm">
+          <div class="login-input-group">
+            <label for="resetTokenInput">Reset Token</label>
+            <div class="input-with-icon">
+              <input type="text" id="resetTokenInput" placeholder="Paste one-time reset token" style="padding-left:14px;" required>
+            </div>
+          </div>
+          <div class="login-input-group">
+            <label for="resetNewPassInput">New Strong Password (&ge;12 chars)</label>
+            <div class="input-with-icon">
+              <input type="password" id="resetNewPassInput" placeholder="Upper, lower, digit &amp; symbol" style="padding-left:14px;" required>
+            </div>
+          </div>
+          <button type="submit" class="btn-submit-login">Confirm Password Reset</button>
+        </form>
+        <button type="button" class="quick-fill-btn" id="backToLoginBtn" style="margin-top:10px;">Back to Sign In</button>
+      </div>
 
       <div id="loginMsg" class="login-status-msg"></div>
 
       <div style="margin-top:20px;padding-top:14px;border-top:1px dashed rgba(255,255,255,0.08);font-size:0.75rem;color:#64748B;display:flex;justify-content:space-between;">
-        <span>Defender SOC Production Node</span>
-        <span style="color:#38BDF8;">Port 8080 (Secured)</span>
+        <span>Defender SOC Authentication Gateway</span>
+        <span style="color:#38BDF8;">Protected Session</span>
       </div>
     </div>
 
   </div>
 
-  <script>
-    // Autofill demo credentials
-    function autofillAdmin() {
-      document.getElementById("username").value = "admin";
-      document.getElementById("password").value = "Admin@2026!";
-      document.getElementById("loginSubmitBtn").focus();
+  <script nonce="{{ csp_nonce|default('') }}">
+    function getCsrfToken() {
+      return document.querySelector('meta[name="csrf-token"]')?.getAttribute("content") || "";
+    }
+    function setCsrfToken(tok) {
+      if (!tok) return;
+      const m = document.querySelector('meta[name="csrf-token"]');
+      if (m) m.setAttribute("content", tok);
     }
 
-    // Form submission
-    document.getElementById("companyLoginForm").addEventListener("submit", async (e) => {
+    const loginForm = document.getElementById("companyLoginForm");
+    const mfaForm = document.getElementById("mfaVerifyForm");
+    const resetPanel = document.getElementById("resetPanel");
+    const msg = document.getElementById("loginMsg");
+    const heading = document.getElementById("loginHeading");
+    const subtitle = document.getElementById("loginSubtitle");
+
+    function showPanel(mode) {
+      loginForm.style.display = mode === "login" ? "" : "none";
+      mfaForm.style.display = mode === "mfa" ? "" : "none";
+      resetPanel.style.display = mode === "reset" ? "" : "none";
+      msg.textContent = "";
+      msg.className = "login-status-msg";
+      if (mode === "mfa") {
+        heading.textContent = "MFA Verification";
+        subtitle.textContent = "Step 2: Enter your authenticator 6-digit TOTP or single-use recovery code.";
+      } else if (mode === "reset") {
+        heading.textContent = "Reset Password";
+        subtitle.textContent = "Request or redeem a single-use time-limited reset token.";
+      } else {
+        heading.textContent = "Authorized Login";
+        subtitle.textContent = "Authenticate with provisioned SOC credentials to access the Defender Console.";
+      }
+    }
+
+    document.getElementById("toggleResetBtn")?.addEventListener("click", () => showPanel("reset"));
+    document.getElementById("backToLoginBtn")?.addEventListener("click", () => showPanel("login"));
+    document.getElementById("mfaCancelBtn")?.addEventListener("click", () => showPanel("login"));
+
+    loginForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const username = document.getElementById("username").value.trim();
-      const password = document.getElementById("password").value.trim();
-      const body = new URLSearchParams({ username, password });
-      const msg = document.getElementById("loginMsg");
+      const password = document.getElementById("password").value;
       const submitBtn = document.getElementById("loginSubmitBtn");
 
       submitBtn.disabled = true;
-      submitBtn.textContent = "Verifying Security Token...";
+      submitBtn.textContent = "Verifying Security Credentials...";
       msg.textContent = "";
 
       try {
-        const res = await fetch("/api/login", { method: "POST", body });
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": getCsrfToken()
+          },
+          body: JSON.stringify({ username, password })
+        });
         const data = await res.json().catch(() => ({}));
+        if (data.csrf_token) setCsrfToken(data.csrf_token);
 
+        if (res.ok && data.ok && data.mfa_required) {
+          showPanel("mfa");
+          document.getElementById("mfaCodeInput")?.focus();
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Sign In to Defender Console";
+          return;
+        }
         if (res.ok && data.ok) {
           msg.textContent = "✓ Access Granted — Initializing Defender Workspace...";
           msg.className = "login-status-msg success";
           setTimeout(() => {
             window.location.href = "/company/dashboard";
-          }, 400);
+          }, 300);
         } else {
-          msg.textContent = `✗ Authentication Failed (Attempt #${data.attempts || 1}). Incident recorded.`;
+          msg.textContent = "✗ " + (data.detail || data.error || "Authentication failed.");
           msg.className = "login-status-msg error";
           submitBtn.disabled = false;
           submitBtn.innerHTML = `
@@ -452,6 +540,67 @@
         msg.className = "login-status-msg error";
         submitBtn.disabled = false;
         submitBtn.textContent = "Sign In to Defender Console";
+      }
+    });
+
+    mfaForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = document.getElementById("mfaCodeInput").value.trim();
+      try {
+        const res = await fetch("/api/login/mfa", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": getCsrfToken()
+          },
+          body: JSON.stringify({ code })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.csrf_token) setCsrfToken(data.csrf_token);
+        if (res.ok && data.ok) {
+          msg.textContent = "✓ MFA Verified — Initializing Defender Console...";
+          msg.className = "login-status-msg success";
+          setTimeout(() => { window.location.href = "/company/dashboard"; }, 250);
+        } else {
+          msg.textContent = "✗ " + (data.detail || "Invalid verification code.");
+          msg.className = "login-status-msg error";
+        }
+      } catch (err) {
+        msg.textContent = "MFA verification error: " + err.message;
+        msg.className = "login-status-msg error";
+      }
+    });
+
+    document.getElementById("resetRequestForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const email = document.getElementById("resetEmailInput").value.trim();
+      const res = await fetch("/api/auth/password-reset/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() },
+        body: JSON.stringify({ email })
+      });
+      const data = await res.json().catch(() => ({}));
+      msg.textContent = data.message || data.detail || "Request processed.";
+      msg.className = res.ok ? "login-status-msg success" : "login-status-msg error";
+    });
+
+    document.getElementById("resetConfirmForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const token = document.getElementById("resetTokenInput").value.trim();
+      const new_password = document.getElementById("resetNewPassInput").value;
+      const res = await fetch("/api/auth/password-reset/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() },
+        body: JSON.stringify({ token, new_password })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        showPanel("login");
+        msg.textContent = "✓ Password updated cleanly. Sign in with your new password.";
+        msg.className = "login-status-msg success";
+      } else {
+        msg.textContent = "✗ " + (data.detail || "Unable to confirm password reset.");
+        msg.className = "login-status-msg error";
       }
     });
 

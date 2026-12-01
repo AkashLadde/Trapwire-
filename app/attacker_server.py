@@ -5,20 +5,28 @@ Targets the Company Defender Server at http://127.0.0.1:8080.
 """
 
 import os
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="TRAPWIRE Offensive Pentest Console")
+from app import security
 
+app = FastAPI(
+    title="TRAPWIRE Offensive Pentest Console",
+    docs_url=None if security.is_production() else "/docs",
+    redoc_url=None,
+    openapi_url=None if security.is_production() else "/openapi.json",
+)
+
+_allowed_origins = security.get_allowed_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=bool(_allowed_origins),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
 )
 
 # Mount static and templates
@@ -31,12 +39,17 @@ templates = Jinja2Templates(directory=templates_dir)
 DEFENDER_PORT = os.getenv("DEFENDER_PORT", "8080")
 
 
+def _ensure_lab_active():
+    if not security.is_lab_enabled():
+        raise HTTPException(status_code=404, detail="Attacker console disabled in production mode.")
+
+
 def _resolve_target_api_base(request: Request) -> str:
     """Resolve defender backend URL from COMPANY_URL or derive dynamically from request host."""
     explicit = os.getenv("COMPANY_URL", "").strip().rstrip("/")
     if explicit:
         return explicit
-    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    scheme = request.url.scheme or "http"
     host = (request.url.hostname or "127.0.0.1").strip()
     return f"{scheme}://{host}:{DEFENDER_PORT}"
 
@@ -49,15 +62,14 @@ VPN_NODES = [
     {"label": "Simulated Exit — Zone D", "fake_ip": "198.51.100.40"},
 ]
 
+# Strictly synthetic placeholder wordlist (never any real/default credential)
 ATTACK_WORDLIST = [
-    "123456",
-    "password",
-    "admin123",
-    "admin@123",
-    "Welcome@123",
-    "qwerty123",
-    "Admin@2026!",
-    "letmein123",
+    "SimWord01!",
+    "TestPhrase#02",
+    "DecoyKey@03",
+    "SampleCred$04",
+    "AuditPass%05",
+    "LabGuess^06",
 ]
 
 
@@ -65,11 +77,12 @@ ATTACK_WORDLIST = [
 @app.get("/login", response_class=HTMLResponse)
 @app.get("/attacker/login", response_class=HTMLResponse)
 def attacker_login_page(request: Request):
+    _ensure_lab_active()
     return templates.TemplateResponse("attacker_login.html", {
         "request": request,
         "target_api_base": _resolve_target_api_base(request),
         "console_url": "/console",
-        "target_username": "admin"
+        "target_username": "demo_operator"
     })
 
 
@@ -77,9 +90,10 @@ def attacker_login_page(request: Request):
 @app.get("/attacker", response_class=HTMLResponse)
 @app.get("/attacker/console", response_class=HTMLResponse)
 def attacker_console(request: Request):
+    _ensure_lab_active()
     return templates.TemplateResponse("attacker_portal.html", {
         "request": request,
-        "target_username": "admin",
+        "target_username": "demo_operator",
         "wordlist": ATTACK_WORDLIST,
         "vpn_nodes": VPN_NODES,
         "target_api_base": _resolve_target_api_base(request),

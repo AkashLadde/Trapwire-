@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token|default('') }}">
+<meta name="user-role" content="{{ user_role|default('Viewer') }}">
+<meta name="user-email" content="{{ user_email|default('') }}">
+<meta name="lab-enabled" content="{{ 'true' if lab_enabled else 'false' }}">
 <title>TrapWire — Enterprise SOC &amp; Defender Console</title>
 <link rel="stylesheet" href="/static/css/style.css">
 </head>
@@ -63,18 +67,22 @@
       <svg class="side-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
       Hardware Nodes &amp; IoT
     </button>
+    <button class="side-link" data-tab="security-admin" id="secAdminNavBtn">
+      <svg class="side-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      Security Admin &amp; DPDP
+    </button>
   </nav>
   {% endif %}
 
   <div class="side-foot">
     <div class="side-user">
       <div class="avatar">{{ username[0]|upper }}</div>
-      <span>{{ username }}</span>
+      <span>{{ username }} <small style="display:block;font-size:0.68rem;color:#94A3B8;">{{ user_role|default('Operator') }}</small></span>
     </div>
-    <a class="side-logout" href="/api/logout">
+    <button type="button" class="side-logout js-logout-btn" style="background:none;border:none;cursor:pointer;width:100%;text-align:left;">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       Sign out
-    </a>
+    </button>
   </div>
 </aside>
 
@@ -83,12 +91,12 @@
   <!-- Organization Utility Strip -->
   <div class="org-strip">
     <div class="org-strip-left">
-      <button class="mobile-menu-btn" id="mobileMenuBtn" onclick="toggleMobileSidebar()" title="Toggle Menu">
+      <button class="mobile-menu-btn" id="mobileMenuBtn" title="Toggle Menu">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
       <span>TrapWire Pvt Ltd</span>
       <span class="org-strip-sep">·</span>
-      <span class="env-pill">DEFENDER PRODUCTION</span>
+      <span class="env-pill">{{ env_mode|upper|default('PRODUCTION') }} CONSOLE</span>
     </div>
     <div class="org-strip-right">
       <span class="region">IN-Mumbai · DPDP Engine</span>
@@ -131,16 +139,20 @@
       <div class="dropdown-menu hidden" id="profileMenu">
         <div class="dropdown-head">
           <div class="dd-name">{{ username }}</div>
-          <div class="dd-role">Security Administrator · TrapWire Pvt Ltd</div>
+          <div class="dd-role">{{ user_role|default('Operator') }} · TrapWire Pvt Ltd</div>
         </div>
+        <button type="button" class="dropdown-item" id="openAccountSecurityBtn" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          Account Security &amp; MFA ({{ 'ON' if mfa_enabled else 'OFF' }})
+        </button>
         <a class="dropdown-item" href="/dpb" target="_blank">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 9h6v6H9z"/></svg>
-          DPB Statutory Register
+          DPB Simulated Register
         </a>
-        <a class="dropdown-item" href="/api/logout">
+        <button type="button" class="dropdown-item js-logout-btn" style="width:100%;text-align:left;background:none;border:none;cursor:pointer;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           Sign out
-        </a>
+        </button>
       </div>
     </div>
   </header>
@@ -191,7 +203,7 @@
         </div>
       </div>
       <div class="stat-card stat-action" style="display:flex; flex-direction:column; justify-content:center; gap:8px;">
-        <button class="btn btn-primary full" id="openAddOrderBtn" onclick="openOrderModal()" style="background:#2563eb; color:#fff; font-weight:600; display:flex; align-items:center; justify-content:center; gap:8px; cursor:pointer;">
+        <button class="btn btn-primary full js-open-order-modal" id="openAddOrderBtn" style="background:#2563eb; color:#fff; font-weight:600; display:flex; align-items:center; justify-content:center; gap:8px; cursor:pointer;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px;"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           Add Customer Order
         </button>
@@ -207,7 +219,7 @@
         <h2>Recent Customer Orders</h2>
         <div style="display:flex; align-items:center; gap:10px;">
           {% if not suspicious %}<span class="tag tag-safe">DPDP Masking Active</span>{% else %}<span class="tag tag-live">Decoy Honeypot Active</span>{% endif %}
-          <button class="btn btn-primary" id="openAddOrderHeaderBtn" onclick="openOrderModal()" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:5px 12px; background:#2563eb; color:#fff; border-radius:6px; font-weight:600; cursor:pointer; border:none;">
+          <button class="btn btn-primary js-open-order-modal" id="openAddOrderHeaderBtn" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:5px 12px; background:#2563eb; color:#fff; border-radius:6px; font-weight:600; cursor:pointer; border:none;">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width:14px;height:14px;"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             + Add Order
           </button>
@@ -260,7 +272,7 @@
             <td><span class="status-pill status-{{ r.status|lower }}">{{ r.status }}</span></td>
             <td class="mono">₹{{ "{:,}".format(r.order_value) }}</td>
             <td style="text-align:right;">
-              <button class="btn-delete-order" data-order-id="{{ r.order_id }}" onclick="window.handleDeleteOrder('{{ r.order_id }}', this)" title="Delete Order" style="background:none; border:none; color:var(--text-muted); cursor:pointer; padding:4px 8px; border-radius:4px;">
+              <button class="btn-delete-order" data-order-id="{{ r.order_id }}" title="Delete Order" style="background:none; border:none; color:var(--text-muted); cursor:pointer; padding:4px 8px; border-radius:4px;">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
               </button>
             </td>
@@ -272,9 +284,9 @@
               <div style="font-size: 24px; margin-bottom: 6px; opacity: 0.7;">📦</div>
               <div style="font-weight: 600; font-size: 14px; color: var(--text-primary); margin-bottom: 4px;">No Customer Order Data on Record</div>
               <div style="font-size: 12px; max-width: 480px; margin: 0 auto 10px; line-height: 1.4; color: var(--text-muted);">
-                All synthetic customer records have been purged. As an administrator, you have full privilege to add authentic orders to this production database.
+                The orders table starts clean. Authorized administrators and managers can add orders to this database.
               </div>
-              <button class="btn btn-primary" id="emptyAddOrderBtn" onclick="openOrderModal()" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:6px 14px; background:#2563eb; color:#fff; border-radius:6px; font-weight:600; cursor:pointer; border:none;">
+              <button class="btn btn-primary js-open-order-modal" id="emptyAddOrderBtn" style="display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:6px 14px; background:#2563eb; color:#fff; border-radius:6px; font-weight:600; cursor:pointer; border:none;">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width:14px;height:14px;"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 + Add Customer Order
               </button>
@@ -411,10 +423,10 @@
       </div>
       <div class="panel-card">
         <div class="panel-card-head"><h2>System Security &amp; Audit Toggles</h2></div>
-        <div class="toggle-row"><div><b>Enforce 2FA for all admins</b><p class="muted small">Require an authenticator app at login.</p></div><label class="toggle"><input type="checkbox" checked><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div><b>Auto session timeout</b><p class="muted small">Sign out idle sessions after 30 minutes.</p></div><label class="toggle"><input type="checkbox" checked><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div><b>Real-Time SOC Broadcast Alerts</b><p class="muted small">Broadcast live threat events across active SOC consoles.</p></div><label class="toggle"><input type="checkbox" checked><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div><b>Audit logging</b><p class="muted small">Record every admin action for compliance review.</p></div><label class="toggle"><input type="checkbox" checked><span class="toggle-slider"></span></label></div>
+        <div class="toggle-row"><div><b>Require MFA for Administrators</b><p class="muted small">Enforce TOTP authenticator onboarding on privileged accounts.</p></div><label class="toggle"><input type="checkbox" class="js-setting-toggle" data-setting-key="policy_mfa_required_for_admin" checked><span class="toggle-slider"></span></label></div>
+        <div class="toggle-row"><div><b>Draft DPDP Incident Reports on Confirmed Alerts</b><p class="muted small">Queue breach PDFs for DPO / Security Lead authorization.</p></div><label class="toggle"><input type="checkbox" class="js-setting-toggle" data-setting-key="policy_auto_dpb_draft" checked><span class="toggle-slider"></span></label></div>
+        <div class="toggle-row"><div><b>Salted SHA-256 PII Export Protection</b><p class="muted small">Protect exported customer PII with keyed one-way SHA-256 digests.</p></div><label class="toggle"><input type="checkbox" class="js-setting-toggle" data-setting-key="policy_salted_export" checked><span class="toggle-slider"></span></label></div>
+        <div class="toggle-row"><div><b>Block Public Self-Registration</b><p class="muted small">Restrict operator account creation to authenticated Administrators.</p></div><label class="toggle"><input type="checkbox" class="js-setting-toggle" data-setting-key="policy_block_public_registration" checked><span class="toggle-slider"></span></label></div>
       </div>
     </div>
   </main>
@@ -444,22 +456,26 @@
   <main class="tab-panel hidden" id="tab-maps">
     <div class="panel-card-head" style="margin-bottom:16px;">
       <h2 style="font-size:1.1rem;">Global Presence &amp; Regional Operations</h2>
-      <span class="tag tag-safe">2 Primary Hubs</span>
+      <span class="tag tag-safe">Zero External Map Framing</span>
     </div>
     <div class="map-grid">
       <div class="map-card">
-        <div class="map-card-head"><span class="map-badge map-badge-hq">Main Headquarters</span><h3>TrapWire Pvt Ltd — Singapore</h3></div>
-        <iframe class="map-frame" loading="lazy" referrerpolicy="no-referrer-when-downgrade"
-          src="https://www.google.com/maps?q=Marina+Bay+Financial+Centre+Singapore&z=15&output=embed"></iframe>
+        <div class="map-card-head"><span class="map-badge map-badge-hq">Primary Governance Node</span><h3>TrapWire Pvt Ltd — Singapore</h3></div>
+        <div style="padding:18px;background:#0b1526;color:#93c5fd;font-family:monospace;font-size:0.82rem;border-bottom:1px solid #1e293b;">
+          <div>COORD: 1.2797° N, 103.8542° E · ZONE: AP-SOUTHEAST</div>
+          <div style="color:#64748b;margin-top:6px;">Local hub directory card (third-party map iframe removed for CSP &amp; privacy).</div>
+        </div>
         <div class="map-card-body">
           <p><svg class="map-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg> Marina Bay Financial Centre, 8 Marina Blvd, Singapore 018981</p>
           <p><svg class="map-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> SGT (UTC+8) · Mon–Fri, 9:00 AM – 6:00 PM SGT</p>
         </div>
       </div>
       <div class="map-card">
-        <div class="map-card-head"><span class="map-badge map-badge-branch">Technology Development Hub</span><h3>TrapWire Pvt Ltd — Bidar</h3></div>
-        <iframe class="map-frame" loading="lazy" referrerpolicy="no-referrer-when-downgrade"
-          src="https://www.google.com/maps?q=Bidar+Karnataka+India&z=13&output=embed"></iframe>
+        <div class="map-card-head"><span class="map-badge map-badge-branch">India DPDP &amp; SOC Operations</span><h3>TrapWire Pvt Ltd — Bidar</h3></div>
+        <div style="padding:18px;background:#0b1526;color:#6ee7b7;font-family:monospace;font-size:0.82rem;border-bottom:1px solid #1e293b;">
+          <div>COORD: 17.9104° N, 77.5199° E · ZONE: IN-SOUTH</div>
+          <div style="color:#64748b;margin-top:6px;">Local hub directory card (third-party map iframe removed for CSP &amp; privacy).</div>
+        </div>
         <div class="map-card-body">
           <p><svg class="map-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg> IT Park Road, Bidar, Karnataka 585401, India</p>
           <p><svg class="map-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> IST (UTC+5:30) · Mon–Fri, 9:30 AM – 6:30 PM IST</p>
@@ -559,41 +575,41 @@
           <span id="socStreamText">LIVE WSS STREAMING</span>
         </div>
 
+        {% if lab_enabled and user_role in ('Administrator', 'Security Lead') %}
         <div class="soc-sim-dropdown">
-          <button class="btn btn-outline-cyan btn-sm" id="socSimBtn" onclick="toggleSimDropdown(event)">
+          <button class="btn btn-outline-cyan btn-sm" id="socSimBtn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-            Execute Threat Vector ▾
+            Lab Test Vector ▾
           </button>
           <div class="soc-sim-menu hidden" id="socSimMenu">
-            <div class="sim-menu-header">OFFENSIVE THREAT VECTOR LAB</div>
-            <button onclick="triggerSimEvent('sqli_attack')" class="sim-menu-item">
+            <div class="sim-menu-header">ISOLATED LAB VECTOR (DEV ONLY)</div>
+            <button data-sim-event="sqli_attack" class="sim-menu-item js-sim-event-btn">
               <span class="sim-dot red"></span>
-              <div><b>SQL Injection Exploit</b><p>Injects malicious UNION payload into orders API</p></div>
+              <div><b>SQL Injection Probe</b><p>Dispatches lab SQLi telemetry</p></div>
             </button>
-            <button onclick="triggerSimEvent('bruteforce_start')" class="sim-menu-item">
+            <button data-sim-event="bruteforce_start" class="sim-menu-item js-sim-event-btn">
               <span class="sim-dot amber"></span>
-              <div><b>Brute-Force Credential Stuffing</b><p>Launches rapid dictionary password attempts</p></div>
+              <div><b>Brute-Force Telemetry</b><p>Dispatches lab brute-force signal</p></div>
             </button>
-            <button onclick="triggerSimEvent('data_exfiltration')" class="sim-menu-item">
+            <button data-sim-event="data_exfiltration" class="sim-menu-item js-sim-event-btn">
               <span class="sim-dot purple"></span>
-              <div><b>Honeypot Decoy Exfiltration</b><p>Steals synthetic customer records &amp; trips canary</p></div>
-            </button>
-            <button onclick="triggerSimEvent('canary_hit')" class="sim-menu-item">
-              <span class="sim-dot cyan"></span>
-              <div><b>Canary Token Attribution</b><p>De-anonymizes adversary hardware &amp; browser</p></div>
+              <div><b>Exfiltration Simulation</b><p>Simulates decoy hashed dump alert</p></div>
             </button>
           </div>
         </div>
+        {% endif %}
 
-        <button class="btn btn-primary btn-sm" onclick="downloadForensicPdf()" title="Download Statutory Audit PDF">
+        <button class="btn btn-primary btn-sm js-download-pdf-btn" title="Download Audit PDF">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           Export Audit PDF
         </button>
 
-        <button class="btn btn-ghost-dark btn-sm" onclick="resetSocDemo()" title="Reset Threat Matrix State">
+        {% if user_role == 'Administrator' %}
+        <button class="btn btn-ghost-dark btn-sm" id="resetSocBtn" title="Reset Runtime Telemetry">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
           Reset
         </button>
+        {% endif %}
       </div>
     </div>
 
@@ -738,17 +754,17 @@
             <h2 style="font-size:1.05rem;color:#F8FAFC;">Live Security Alert Stream</h2>
             <span class="alert-count-badge" id="totalAlertsCount">0</span>
           </div>
-          <div class="alert-filter-chips">
-            <button class="filter-chip active" data-filter="all" onclick="filterAlerts('all', this)">All</button>
-            <button class="filter-chip" data-filter="critical" onclick="filterAlerts('critical', this)">Critical</button>
-            <button class="filter-chip" data-filter="warning" onclick="filterAlerts('warning', this)">Warnings</button>
-            <button class="filter-chip" data-filter="canary" onclick="filterAlerts('canary', this)">Canary</button>
+          <div class="alert-filter-chips" id="alertFilterChips">
+            <button class="filter-chip active" data-filter="all">All</button>
+            <button class="filter-chip" data-filter="critical">Critical</button>
+            <button class="filter-chip" data-filter="warning">Warnings</button>
+            <button class="filter-chip" data-filter="canary">Canary</button>
           </div>
         </div>
 
         <div class="alert-search-row">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <input type="text" id="alertSearchInput" placeholder="Filter alerts by IP, attack vector, or keywords…" oninput="handleAlertSearch(this.value)">
+          <input type="text" id="alertSearchInput" placeholder="Filter alerts by IP, attack vector, or keywords…">
         </div>
 
         <div id="alertFeed" class="alert-feed" style="max-height:480px;overflow-y:auto;">
@@ -763,9 +779,9 @@
       <div class="panel-card">
         <div class="panel-card-head">
           <div style="display:flex;align-items:center;gap:8px;">
-            <h2 style="font-size:1.05rem;color:#F8FAFC;">DPDP Statutory Compliance Vault</h2>
+            <h2 style="font-size:1.05rem;color:#F8FAFC;">DPDP Privacy &amp; Breach Vault</h2>
           </div>
-          <span class="kpi-tag green">ACT 2023 VERIFIED</span>
+          <span class="kpi-tag green">DPDP SEC. 8(6) WORKFLOW</span>
         </div>
 
         <!-- 72-Hour Statutory Countdown Timer Card -->
@@ -775,7 +791,7 @@
               <span class="pulse-dot green"></span>
               <span style="font-weight:700;color:#F8FAFC;font-size:0.85rem;">STATUTORY 72-HR REPORTING CLOCK</span>
             </div>
-            <span class="countdown-status compliant">IN FULL COMPLIANCE</span>
+            <span class="countdown-status compliant">SIMULATED AUDIT QUEUE</span>
           </div>
           <div class="countdown-timer-row">
             <div class="time-block"><span class="time-val" id="clockHours">71</span><span class="time-lbl">HOURS</span></div>
@@ -784,27 +800,27 @@
             <span class="time-sep">:</span>
             <div class="time-block"><span class="time-val" id="clockSecs">48</span><span class="time-lbl">SECS</span></div>
           </div>
-          <p class="countdown-desc">Digital Personal Data Protection Act, 2023 requires all data fiduciaries to submit incident notifications to the Data Protection Board within 72 hours of detection.</p>
+          <p class="countdown-desc">Digital Personal Data Protection Act, 2023 breach drafts require explicit DPO / Security Lead authorization prior to external notification.</p>
         </div>
 
         <!-- Ad-Hoc Report Generation Button -->
         <div style="margin:16px 0;">
           <button class="btn btn-primary full" id="reportBtn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-            Generate Official Breach Notification (PDF)
+            Generate Breach Draft PDF
           </button>
           <p id="reportMsg" class="msg" style="margin-top:8px;text-align:center;"></p>
         </div>
 
-        <!-- Auto-Submitted DPB Registry Filings -->
+        <!-- Simulated DPB Registry Filings -->
         <div class="dpb-filings-header">
-          <h3 class="sub-head" style="margin:0;">Filed Regulatory Submissions</h3>
+          <h3 class="sub-head" style="margin:0;">Logged Breach Drafts &amp; Filings</h3>
           <a href="/dpb" target="_blank" class="ext-link" style="font-size:0.8rem;">
-            Open DPB Register ↗
+            Open Simulated DPB Register ↗
           </a>
         </div>
         <div id="submittedReports" class="submitted-reports-feed" style="max-height:220px;overflow-y:auto;margin-top:8px;">
-          <p class="muted small" style="text-align:center;padding:20px 0;">No filings submitted yet. Trigger an attack to file automatically.</p>
+          <p class="muted small" style="text-align:center;padding:20px 0;">No filings logged yet.</p>
         </div>
       </div>
     </div>
@@ -815,14 +831,14 @@
     <div class="panel-card-head" style="margin-bottom:16px;">
       <h2 style="font-size:1.15rem;">Physical Hardware Threat Nodes &amp; IoT Setup</h2>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-primary" onclick="triggerHardwareTest()" id="hwTestBtn">
+        <button class="btn btn-primary" id="hwTestBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           Test Siren &amp; OLED
         </button>
-        <button class="btn" onclick="silenceHardware()" id="hwSilenceBtn" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;">
+        <button class="btn" id="hwSilenceBtn" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;">
           🔕 Silence
         </button>
-        <button class="btn" onclick="muteHardware()" id="hwMuteBtn" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;">
+        <button class="btn" id="hwMuteBtn" style="background:#1e293b;color:#e2e8f0;border:1px solid #334155;">
           🔈 Mute buzzer
         </button>
       </div>
@@ -943,6 +959,124 @@
       </div>
     </div>
   </main>
+
+  <!-- 9. TAB: SECURITY ADMIN, SESSIONS, AUDIT LOGS, CANARIES & DPDP PRIVACY -->
+  <main class="tab-panel hidden" id="tab-security-admin">
+    <div class="panel-card-head" style="margin-bottom:16px;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h2 style="font-size:1.15rem;">Security Governance, Audit Trail &amp; DPDP Compliance Controls</h2>
+        <p class="muted small">Authenticated administrative controls — server-side sessions, rate-limit events, canary tokens, and DPDP Act 2023 workflows.</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-dark btn-sm" id="secRefreshBtn">↻ Refresh Security Data</button>
+        <button class="btn btn-primary btn-sm" id="secReauthOpenBtn">Step-Up Re-Auth</button>
+        <button class="btn btn-outline btn-sm" id="secRetentionBtn">Enforce Retention Cleanup</button>
+      </div>
+    </div>
+
+    <!-- Config, Honeypot Isolation & Vulnerability Scan Status -->
+    <div class="proj-grid" style="margin-bottom:18px;">
+      <div class="panel-card">
+        <div class="panel-card-head"><h2>Environment &amp; Isolation Posture</h2><span class="tag tag-safe" id="secEnvModeTag">—</span></div>
+        <div id="secConfigSummary" style="font-size:0.84rem;line-height:1.6;">Loading security configuration checks…</div>
+      </div>
+      <div class="panel-card">
+        <div class="panel-card-head"><h2>Dependency Vulnerability Scan &amp; Retention</h2></div>
+        <div id="secDepScanSummary" style="font-size:0.84rem;line-height:1.6;margin-bottom:12px;">Checking scan artifacts…</div>
+        <form id="retentionPolicyForm" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+          <div>
+            <label style="font-size:0.75rem;display:block;margin-bottom:4px;">CERT-In Log Retention (days &ge; 180)</label>
+            <input type="number" id="retLogDays" min="180" max="3650" value="180" style="width:120px;">
+          </div>
+          <div>
+            <label style="font-size:0.75rem;display:block;margin-bottom:4px;">Order Data Retention (days)</label>
+            <input type="number" id="retOrderDays" min="30" max="3650" value="365" style="width:120px;">
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Save Policy</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Active Sessions & Canary Tokens -->
+    <div class="proj-grid" style="margin-bottom:18px;">
+      <div class="panel-card">
+        <div class="panel-card-head"><h2>Active Authenticated Sessions</h2><span class="table-count" id="secSessionsCount">0</span></div>
+        <div class="table-scroll" style="max-height:260px;overflow-y:auto;">
+          <table class="data-table">
+            <thead><tr><th>User</th><th>Role</th><th>IP</th><th>MFA</th><th style="text-align:right;">Action</th></tr></thead>
+            <tbody id="secSessionsBody"><tr><td colspan="5" class="muted" style="text-align:center;">Loading sessions…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-head"><h2>Canary Token Registry (CSPRNG + TTL)</h2><span class="table-count" id="secCanaryCount">0</span></div>
+        <form id="createCanaryForm" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+          <input type="text" id="canaryPurposeInput" placeholder="Purpose (e.g. export_decoy_audit)" required style="flex:1;min-width:160px;">
+          <input type="number" id="canaryTtlInput" min="1" max="720" value="24" style="width:84px;" title="TTL hours">
+          <button type="submit" class="btn btn-primary btn-sm">Mint Token</button>
+        </form>
+        <div class="table-scroll" style="max-height:210px;overflow-y:auto;">
+          <table class="data-table">
+            <thead><tr><th>Token</th><th>Purpose</th><th>Hits</th><th>Status</th><th style="text-align:right;">Action</th></tr></thead>
+            <tbody id="secCanaryBody"><tr><td colspan="5" class="muted" style="text-align:center;">No canary tokens.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Audit Trail & Rate-Limit Monitor -->
+    <div class="proj-grid" style="margin-bottom:18px;">
+      <div class="panel-card">
+        <div class="panel-card-head"><h2>Security Audit Logs (Append-Only)</h2><span class="table-count" id="secAuditCount">0</span></div>
+        <div class="table-scroll" style="max-height:280px;overflow-y:auto;">
+          <table class="data-table">
+            <thead><tr><th>Time</th><th>Actor</th><th>Event</th><th>Target</th><th>Outcome</th></tr></thead>
+            <tbody id="secAuditBody"><tr><td colspan="5" class="muted" style="text-align:center;">Loading audit events…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel-card">
+        <div class="panel-card-head"><h2>Rate-Limit Blocks &amp; User Lock Controls</h2><span class="table-count" id="secRateLimitCount">0</span></div>
+        <div class="table-scroll" style="max-height:280px;overflow-y:auto;">
+          <table class="data-table">
+            <thead><tr><th>Time</th><th>Bucket</th><th>Endpoint</th><th>IP Address</th></tr></thead>
+            <tbody id="secRateLimitBody"><tr><td colspan="4" class="muted" style="text-align:center;">No rate-limit triggers recorded.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- DPDP Privacy Notice & Data Principal Rights Workflow -->
+    <div class="panel-card">
+      <div class="panel-card-head">
+        <h2>DPDP Act, 2023 — Consent, Access, Correction &amp; Erasure Requests</h2>
+        <span class="tag tag-safe">Privacy Rights Workflow</span>
+      </div>
+      <div class="doc-callout" style="margin-bottom:14px;">
+        <b>DPDP Privacy Notice:</b> TRAPWIRE collects customer order metadata solely for order fulfillment and SOC deception defense. Data Principals may request access, correction, consent withdrawal, or PII erasure (with anonymized financial ledger retention).
+      </div>
+      <form id="dpdpRequestForm" style="display:grid;grid-template-columns:180px 1fr 140px 1fr auto;gap:8px;margin-bottom:14px;">
+        <select id="dpdpReqType">
+          <option value="consent_grant">Consent Grant</option>
+          <option value="consent_withdraw">Consent Withdraw</option>
+          <option value="access">Access Summary</option>
+          <option value="correction">Correction Request</option>
+          <option value="erasure">PII Erasure Request</option>
+        </select>
+        <input type="email" id="dpdpSubjectEmail" placeholder="Customer email">
+        <input type="text" id="dpdpOrderId" placeholder="Order ID (opt)">
+        <input type="text" id="dpdpDetails" placeholder="Reason / requested update">
+        <button type="submit" class="btn btn-primary btn-sm">Log DPDP Request</button>
+      </form>
+      <div class="table-scroll" style="max-height:240px;overflow-y:auto;">
+        <table class="data-table">
+          <thead><tr><th>Req ID</th><th>Type</th><th>Subject</th><th>Status</th><th>Details</th><th style="text-align:right;">Action</th></tr></thead>
+          <tbody id="dpdpRequestsBody"><tr><td colspan="6" class="muted" style="text-align:center;">No DPDP privacy requests recorded.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
   {% endif %}
 </div>
 
@@ -953,12 +1087,12 @@
   <div class="modal-box" style="max-width:540px;">
     <div class="modal-head">
       <h3>Add New Customer Order</h3>
-      <button class="modal-close" id="closeAddOrderModal" onclick="closeOrderModal()">&times;</button>
+      <button class="modal-close" id="closeAddOrderModal">&times;</button>
     </div>
     <p style="font-size:12px; color:var(--text-muted); margin:4px 0 16px;">
-      Admin privilege active. Sensitive PII (Aadhaar, PAN, Card) is automatically masked under the DPDP Act, 2023.
+      Authorized access active. Sensitive PII (Aadhaar, PAN, Card) is masked under DPDP Act, 2023.
     </p>
-    <form id="addOrderForm" onsubmit="handleOrderFormSubmit(event)">
+    <form id="addOrderForm">
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
         <div style="grid-column: span 2;">
           <label style="font-size:12px; font-weight:600; margin-bottom:4px; display:block;">Customer Full Name *</label>
@@ -1007,7 +1141,7 @@
         </div>
       </div>
       <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:20px;">
-        <button type="button" class="btn btn-dark" id="cancelAddOrderModal" onclick="closeOrderModal()">Cancel</button>
+        <button type="button" class="btn btn-dark" id="cancelAddOrderModal">Cancel</button>
         <button type="submit" class="btn btn-primary" id="saveAddOrderBtn" style="background:#2563eb; color:#fff; font-weight:600; cursor:pointer;">Save Customer Order</button>
       </div>
     </form>
@@ -1035,7 +1169,7 @@
 
 <div class="modal-overlay hidden" id="inviteUserModal">
   <div class="modal-box">
-    <div class="modal-head"><h3>Invite Team Member</h3><button class="modal-close" id="closeInviteModal">&times;</button></div>
+    <div class="modal-head"><h3>Provision / Invite Team Member</h3><button class="modal-close" id="closeInviteModal">&times;</button></div>
     <form id="inviteUserForm">
       <label>Full name</label>
       <input type="text" id="iuName" required placeholder="Member full name">
@@ -1049,10 +1183,71 @@
         <option>Security Lead</option>
         <option>Administrator</option>
       </select>
-      <button class="btn btn-primary full" type="submit" style="margin-top:16px;">Send Invite</button>
+      <label>Optional Initial Password (&ge;12 chars, leaves directory-only if blank)</label>
+      <input type="password" id="iuPassword" placeholder="Optional strong password">
+      <button class="btn btn-primary full" type="submit" style="margin-top:16px;">Save User</button>
     </form>
   </div>
 </div>
+
+<!-- ACCOUNT SECURITY, PASSWORD CHANGE & PYOTP MFA MODAL -->
+<div class="modal-overlay hidden" id="accountSecurityModal" style="z-index:10050;">
+  <div class="modal-box" style="max-width:560px;">
+    <div class="modal-head">
+      <h3>Account Security, Password &amp; PyOTP MFA</h3>
+      <button class="modal-close" id="closeAccountSecurityModal">&times;</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px;">
+        <h4 style="margin:0 0 8px;">Multi-Factor Authentication (TOTP)</h4>
+        <form id="mfaStartEnrollForm" style="display:flex;gap:8px;align-items:center;">
+          <input type="password" id="mfaEnrollPass" placeholder="Current password to start MFA setup" required style="flex:1;">
+          <button type="submit" class="btn btn-primary btn-sm">Setup TOTP MFA</button>
+        </form>
+        <div id="mfaQrBox" class="hidden" style="margin-top:10px;">
+          <div id="mfaQrSvgWrap" style="background:#fff;padding:8px;display:inline-block;border-radius:6px;"></div>
+          <p class="small muted">Secret Key: <code id="mfaSecretText"></code></p>
+          <form id="mfaConfirmEnrollForm" style="display:flex;gap:8px;">
+            <input type="text" id="mfaConfirmCode" placeholder="Enter 6-digit OTP" required>
+            <button type="submit" class="btn btn-primary btn-sm">Confirm &amp; Activate MFA</button>
+          </form>
+        </div>
+        <div id="mfaRecoveryBox" class="hidden" style="margin-top:10px;background:#fff7ed;padding:10px;border-radius:6px;">
+          <b>Single-Use Recovery Codes (save offline now):</b>
+          <pre id="mfaRecoveryPre" style="margin:6px 0 0;font-size:0.78rem;"></pre>
+        </div>
+      </div>
+
+      <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px;">
+        <h4 style="margin:0 0 8px;">Rotate Account Password</h4>
+        <form id="changePasswordForm" style="display:flex;flex-direction:column;gap:8px;">
+          <input type="password" id="cpCurrent" placeholder="Current password" required>
+          <input type="password" id="cpNew" placeholder="New strong password (>=12 chars, upper/lower/digit/symbol)" required>
+          <button type="submit" class="btn btn-dark btn-sm">Change Password &amp; Revoke Other Sessions</button>
+        </form>
+      </div>
+      <p id="accountSecMsg" class="msg"></p>
+    </div>
+  </div>
+</div>
+
+<!-- STEP-UP RE-AUTH MODAL -->
+<div class="modal-overlay hidden" id="reauthModal" style="z-index:10060;">
+  <div class="modal-box" style="max-width:420px;">
+    <div class="modal-head">
+      <h3>Step-Up Re-Authentication</h3>
+      <button class="modal-close" id="closeReauthModal">&times;</button>
+    </div>
+    <p class="small muted">Confirm your password (and OTP if MFA enabled) to authorize sensitive admin operations for 5 minutes.</p>
+    <form id="reauthForm" style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+      <input type="password" id="reauthPassInput" placeholder="Current password" required>
+      <input type="text" id="reauthOtpInput" placeholder="6-digit MFA code (if enabled)">
+      <button type="submit" class="btn btn-primary full">Verify Identity</button>
+      <p id="reauthMsg" class="msg"></p>
+    </form>
+  </div>
+</div>
+
 <div class="toast hidden" id="workspaceToast"></div>
 
 <!-- INTERACTIVE DOCUMENT READER MODAL -->
@@ -1063,19 +1258,19 @@
         <span class="doc-badge-pill policy" id="docReaderBadge">POLICY</span>
         <div>
           <h3 class="doc-reader-title" id="docReaderHeading">Data Protection &amp; Privacy Policy</h3>
-          <div class="doc-reader-meta" id="docReaderMeta">DPDP Act, 2023 Compliance Framework · 5 min read</div>
+          <div class="doc-reader-meta" id="docReaderMeta">DPDP Act, 2023 Compliance Framework</div>
         </div>
       </div>
-      <button class="doc-reader-close-btn" onclick="closeDocReader()">&times;</button>
+      <button class="doc-reader-close-btn" id="closeDocReaderBtn">&times;</button>
     </div>
     <div class="doc-reader-body" id="docReaderBody">
       <!-- Rich interactive article content injected by workspace.js -->
     </div>
     <div class="doc-reader-footer">
       <span style="font-size:0.8rem;color:#64748B;">TrapWire Pvt Ltd · Governance &amp; Compliance Portal</span>
-      <button class="doc-reader-footer-btn" onclick="showToast('Document downloaded (PDF export).')">
+      <button class="doc-reader-footer-btn js-download-pdf-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        Download Document (PDF)
+        Export Audit Report (PDF)
       </button>
     </div>
   </div>
@@ -1089,7 +1284,7 @@
         <span class="badge-dot" style="background:#EF4444;box-shadow:0 0 8px #EF4444;width:8px;height:8px;border-radius:50%;"></span>
         <h3 style="color:#FFFFFF;margin:0;font-size:1.15rem;" id="forensicModalTitle">🚨 Attacker Forensic Dossier &amp; Incident Telemetry</h3>
       </div>
-      <button class="modal-close" onclick="closeForensicModal()" style="color:#94A3B8;font-size:1.4rem;background:none;border:none;cursor:pointer;">&times;</button>
+      <button class="modal-close" id="closeForensicModalBtn" style="color:#94A3B8;font-size:1.4rem;background:none;border:none;cursor:pointer;">&times;</button>
     </div>
     
     <div style="padding:16px 0;display:flex;flex-direction:column;gap:16px;font-size:0.85rem;color:#CBD5E1;">
@@ -1127,11 +1322,11 @@
         </div>
       </div>
 
-      <!-- Statutory DPB Compliance Filing -->
+      <!-- Simulated DPB Filing Status -->
       <div style="background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.25);border-radius:8px;padding:14px;display:flex;justify-content:space-between;align-items:center;">
         <div>
-          <div style="font-weight:700;color:#10B981;margin-bottom:2px;">📄 DATA PROTECTION BOARD (DPB) STATUTORY FILING</div>
-          <div style="font-size:0.78rem;color:#94A3B8;">Auto-filed under DPDP Act, 2023 · Ack: <b id="fmAckId" style="color:#FFFFFF;">None</b></div>
+          <div style="font-weight:700;color:#10B981;margin-bottom:2px;">📄 DPB SIMULATED COMPLIANCE REGISTRY</div>
+          <div style="font-size:0.78rem;color:#94A3B8;">Requires DPO authorization · Ref: <b id="fmAckId" style="color:#FFFFFF;">None</b></div>
         </div>
         <div style="display:flex;gap:8px;">
           <a href="/dpb" target="_blank" id="fmDpbLink" class="btn btn-primary" style="padding:6px 12px;font-size:0.78rem;text-decoration:none;">
@@ -1143,8 +1338,8 @@
     </div>
 
     <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:12px;border-top:1px solid rgba(255,255,255,0.1);padding-top:12px;">
-      <button class="btn btn-dark" onclick="closeForensicModal()">Close Dossier</button>
-      <button class="btn btn-primary" id="fmDownloadPdfBtn" onclick="downloadForensicPdf()">
+      <button class="btn btn-dark" id="closeForensicFooterBtn">Close Dossier</button>
+      <button class="btn btn-primary js-download-pdf-btn" id="fmDownloadPdfBtn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         Download Official Breach Report (PDF)
       </button>
@@ -1153,43 +1348,15 @@
 </div>
 {% endif %}
 
-<!-- Popups removed: all security alerts appear inside the Security Center feed and notification bell -->
-
-<script>
-(function() {
-  const h = document.getElementById("welcomeHeading");
-  if (!h) return;
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
-  h.textContent = greeting + ", {{ username }}";
-})();
-
-function toggleMobileSidebar() {
-  const sidebar = document.getElementById("appSidebar");
-  if (sidebar) sidebar.classList.toggle("mobile-open");
-}
-
-function triggerHardwareTest() {
-  const btn = document.getElementById("hwTestBtn");
-  if (btn) btn.disabled = true;
-  fetch("/api/hardware/trigger-test", { method: "POST" })
-    .then(r => r.json())
-    .then(data => {
-      showToast("Hardware alarm triggered successfully.");
-      if (btn) btn.disabled = false;
-    })
-    .catch(err => {
-      showToast("Error triggering hardware test: " + err.message);
-      if (btn) btn.disabled = false;
-    });
-}
+<script nonce="{{ csp_nonce|default('') }}">
+window.SUSPICIOUS = {{ 'true' if suspicious else 'false' }};
+window.CURRENT_USER_NAME = {{ username|tojson }};
+window.CURRENT_USER_ROLE = {{ user_role|default('Viewer')|tojson }};
 </script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 <script id="recordsData" type="application/json">{{ records|tojson }}</script>
-<script src="/static/js/company.js?v={{ range(1000, 99999)|random }}"></script>
-<script>window.SUSPICIOUS = {{ 'true' if suspicious else 'false' }};</script>
+<script src="/static/js/company.js?v=sec2026"></script>
 {% if not suspicious %}
-<script src="/static/js/workspace.js?v={{ range(1000, 99999)|random }}"></script>
+<script src="/static/js/workspace.js?v=sec2026"></script>
 {% endif %}
 </body>
 </html>

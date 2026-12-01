@@ -45,10 +45,9 @@ USE 'export data' TO EXTRACT PAYLOAD.`
       "master_keys.bak": {
         size: "1.2 KB",
         type: "key",
-        content: `-----BEGIN RSA PRIVATE KEY-----
-MIIEowIBAAKCAQEA0wJd8tQ4Wb5z9Q5vK9f2z7l0wY3k8J4m7p8q2r6t9u0v1w3x
-y5z7a9b1c3d5e7f9g1h3j5k7m9n1p3q5r7s9t1u3v5w7x9y1z3a5b7c9d1e3f5g7
------END RSA PRIVATE KEY-----`
+        content: `[SYNTHETIC PLACEHOLDER KEY MATERIAL]
+KEY-TYPE: RSA-4096-TEST-DECOY (NOT A REAL PRIVATE KEY)
+FINGERPRINT: 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF`
       }
     },
     "onion_links": {
@@ -89,12 +88,10 @@ Canary tracking tokens auto-report breach telemetry to India's DPB.
       "hash_dump.txt": {
         size: "1.8 KB",
         type: "hashes",
-        content: `[CAPTURED SHA-256 HASHES (TARGET SHADOW DUMP)]
-8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92 : 123456
-5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8 : password
-65e84be33532fb784c48129675f9eff3a682b27168c0ea744b2cf58ee02337c5 : qwerty123
-a94a8fe5ccb19ba61c4c0873d391e987982fbbd3fc964b97a2243d578ee192b0 : letmein123
-c897bf1277a06f34e6e66cf533b769ea8d407670733d3d622f6d2f36b6d51012 : Admin@2026!`
+        content: `[SYNTHETIC SAMPLE DIGEST LIST (TRAINING PLACEHOLDERS)]
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 : SimWord01!
+d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
+9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 : DecoyKey@03`
       }
     },
     "zero_logs": {
@@ -126,10 +123,10 @@ c897bf1277a06f34e6e66cf533b769ea8d407670733d3d622f6d2f36b6d51012 : Admin@2026!`
     canaryArmed: true,
     honeypotActive: false,
     incidentId: "NONE",
-    targetUser: window.TARGET_USERNAME || "admin",
+    targetUser: window.TARGET_USERNAME || "demo_operator",
     wordlist: window.WORDLIST || [
-      "123456", "password", "admin123", "admin@123",
-      "Welcome@123", "qwerty123", "Admin@2026!", "letmein123"
+      "SimWord01!", "TestPhrase#02", "DecoyKey@03",
+      "SampleCred$04", "AuditPass%05", "LabGuess^06"
     ]
   };
   window.AttackerState = state;
@@ -788,11 +785,9 @@ c897bf1277a06f34e6e66cf533b769ea8d407670733d3d622f6d2f36b6d51012 : Admin@2026!`
       await sleep(200);
 
       const hashes = [
-        { plain: "123456", hash: "8d969eef6ecad3c29a3a..." },
-        { plain: "password", hash: "5e884898da28047151d0..." },
-        { plain: "qwerty123", hash: "65e84be33532fb784c48..." },
-        { plain: "letmein123", hash: "a94a8fe5ccb19ba61c4c..." },
-        { plain: "Admin@2026!", hash: "c897bf1277a06f34e6e6..." }
+        { plain: "SimWord01!", hash: "e3b0c44298fc1c149afb..." },
+        { plain: "TestPhrase#02", hash: "d7a8fbb307d7809469ca..." },
+        { plain: "DecoyKey@03", hash: "9f86d081884c7d659a2f..." }
       ];
 
       for (const h of hashes) {
@@ -973,14 +968,20 @@ c897bf1277a06f34e6e66cf533b769ea8d407670733d3d622f6d2f36b6d51012 : Admin@2026!`
 
   // --- Input Command Handling ---
 
+  function escHtml(s) {
+    const d = document.createElement("div");
+    d.textContent = s === null || s === undefined ? "" : String(s);
+    return d.innerHTML;
+  }
+
   async function handleCommand(cmdRaw) {
     const cmd = cmdRaw.trim();
     if (!cmd) return;
 
-    // Echo input prompt
-    const promptUser = sessionStorage.getItem("kali_user") || "root";
-    const promptPathStr = state.currentDir === "root" ? "~/workspace" : `~/workspace/${state.currentDir}`;
-    printLine(`<span style="color:#10b981;">${promptUser}</span><span style="color:#94a3b8;">@</span><span style="color:#ef4444;">kali</span>:<span style="color:#818cf8;">${promptPathStr}</span><span style="color:#ff003b;">#</span> ${cmd}`);
+    // Echo input prompt (HTML-escaped to avoid terminal DOM XSS)
+    const promptUser = escHtml(sessionStorage.getItem("kali_user") || "root");
+    const promptPathStr = escHtml(state.currentDir === "root" ? "~/workspace" : `~/workspace/${state.currentDir}`);
+    printLine(`<span style="color:#10b981;">${promptUser}</span><span style="color:#94a3b8;">@</span><span style="color:#ef4444;">kali</span>:<span style="color:#818cf8;">${promptPathStr}</span><span style="color:#ff003b;">#</span> ${escHtml(cmd)}`);
 
     // Add to history
     state.history.push(cmd);

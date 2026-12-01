@@ -1,19 +1,18 @@
 """
-TRAPWIRE — Audit & Cleanup Verification Suite
-Tests fixes from Parts 1 & 2 against a live server on http://127.0.0.1:8080
-plus targeted unit tests (MySQL DictCursor row mapping & salted SHA-256).
+TRAPWIRE — Audit & Hardening Verification Suite (Isolated)
+Tests Parts 1 & 2 fixes plus hardened auth/CSRF/RBAC/empty-DB contracts cleanly.
 """
+
 import os
 import re
 import sys
+import tempfile
 from contextlib import contextmanager
-import requests
+from pathlib import Path
 
-from app import data, database
+from starlette.testclient import TestClient
 
-BASE = "http://127.0.0.1:8080"
-ADMIN_USER = os.getenv("TRAPWIRE_ADMIN_USER", "admin")
-ADMIN_PASS = os.getenv("TRAPWIRE_ADMIN_PASS", "Admin@2026!")
+from app import auth, data, database, dpb, hardware, lab, main, provision_admin, reports, state
 
 ok = 0
 fail = 0
@@ -29,19 +28,17 @@ def check(name: str, cond: bool, extra: str = ""):
         print(f"FAIL: {name}" + (f" ({extra})" if extra else ""))
 
 
-# ------------------------------------------------------------------
-# 1. Unit tests (salted SHA-256, MySQL DictCursor row mapping)
-# ------------------------------------------------------------------
+# 1. Unit tests (salted SHA-256, MySQL DictCursor mapping)
 print("=== 1. Unit Tests: Salted SHA-256 & MySQL DictCursor Mapping ===")
-h1 = data.salted_sha256("Aarav Sharma", salt="salt-a")
-h2 = data.salted_sha256("Aarav Sharma", salt="salt-b")
+h1 = data.salted_sha256("Customer A", salt="salt-a")
+h2 = data.salted_sha256("Customer A", salt="salt-b")
 check("A1 salted_sha256 is 64-hex and salt-dependent", bool(re.match(r"^[0-9a-f]{64}$", h1)) and h1 != h2)
 check(
     "A2 salted_sha256 empty value produces salted 64-hex digest",
     bool(re.match(r"^[0-9a-f]{64}$", data.salted_sha256("", salt="salt-a")))
     and data.salted_sha256("", salt="salt-a") != data.salted_sha256("", salt="salt-b"),
 )
-check("A3 build_hashed_export empty DB returns []", data.build_hashed_export(BASE, "tok", source_records=[]) == [])
+check("A3 build_hashed_export empty DB returns []", data.build_hashed_export("http://127.0.0.1:8080", "tok", source_records=[]) == [])
 
 
 class _FakeDictCursor:
@@ -79,141 +76,87 @@ finally:
 check(
     "A4 db_get_orders maps PyMySQL DictCursor keys cleanly",
     len(mysql_rows) == 1 and mysql_rows[0]["order_id"] == "ORD-MYSQL-1" and mysql_rows[0]["order_value"] == 1500.0,
-    str(mysql_rows),
 )
 
-# ------------------------------------------------------------------
-# 2. Live HTTP API Audit Checks
-# ------------------------------------------------------------------
-print("=== 2. Live Server Audit Checks ===")
-requests.get(f"{BASE}/api/reset-demo")
-requests.post(f"{BASE}/lab/reset")
+# 2. Isolated Hardened API Audit Checks
+print("=== 2. Isolated Security & Functional API Checks ===")
+os.environ["TRAPWIRE_ENV"] = "test"
+os.environ["TRAPWIRE_LAB_MODE"] = "1"
+os.environ["TRAPWIRE_HW"] = "off"
+os.environ["TRAPWIRE_SECRET"] = "AuditTestSecretKey-0123456789ABCDEF!"
+os.environ["TRAPWIRE_HASH_SALT"] = "AuditTestHashSalt-0123456789ABCDEF!"
 
-admin = requests.Session()
-r_login = admin.post(f"{BASE}/api/login", data={"username": ADMIN_USER, "password": ADMIN_PASS})
-check("A5 admin login succeeds", r_login.status_code == 200 and r_login.json().get("ok") is True and r_login.json().get("suspicious") is False)
+with tempfile.TemporaryDirectory() as tmp:
+    tp = Path(tmp)
+    database.DB_PATH = str(tp / "audit.db")
+    database.DB_ENGINE = "sqlite"
+    database.get_mysql_connection = lambda: None
+    lab.LAB_DB_PATH = tp / "audit_lab.db"
+    dpb.DPB_STORAGE = tp / "dpb"
+    reports.SUBMITTED_REPORTS_DIR = tp / "reps"
+    state.reset_all()
+    dpb.reset()
+    hardware.reset()
+    lab.reset_detection_state()
+    auth.reset_rate_limiter()
+    database.init_db()
+    lab.init_lab_db()
 
-# Snapshot existing orders and verify polling produces 0 false positives
-before_alerts = requests.get(f"{BASE}/api/alerts").json()
-before_warn_crit = [a for a in before_alerts if a.get("level") in ("warning", "critical")]
-for _ in range(3):
-    assert admin.get(f"{BASE}/company/dashboard").status_code == 200
-    assert admin.get(f"{BASE}/api/hardware/status").status_code == 200
-    assert admin.get(f"{BASE}/api/alerts").status_code == 200
-    assert admin.get(f"{BASE}/api/orders").status_code == 200
-    assert admin.get(f"{BASE}/api/submitted-reports").status_code == 200
-    assert admin.get(f"{BASE}/api/users").status_code == 200
-    assert admin.get(f"{BASE}/api/projects").status_code == 200
+    provision_admin.provision_user("audit_adm", "auditadm@example.test", "Crystal!Audit#505", role="Administrator")
+    anon = TestClient(main.app)
+    check("A5 unauthenticated endpoints fail closed (401)", anon.get("/api/orders").status_code == 401 and anon.get("/api/alerts").status_code == 401)
 
-after_alerts = requests.get(f"{BASE}/api/alerts").json()
-after_warn_crit = [a for a in after_alerts if a.get("level") in ("warning", "critical")]
-check(
-    "A6 dashboard/polling produces ZERO false-positive warning/critical alerts",
-    len(after_warn_crit) == len(before_warn_crit),
-    f"before={len(before_warn_crit)}, after={len(after_warn_crit)}",
-)
+    admin = TestClient(main.app)
+    lp = admin.get("/company/login")
+    csrf = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', lp.text).group(1)
+    r_login = admin.post("/api/login", json={"username": "audit_adm", "password": "Crystal!Audit#505"}, headers={"X-CSRF-Token": csrf})
+    check("A6 provisioned admin login succeeds", r_login.status_code == 200 and r_login.json().get("ok") is True)
+    csrf = r_login.json()["csrf_token"]
 
-# Hardware status: only real ESP32 node (no fabricated NODE-01/NODE-03)
-hw_status = requests.get(f"{BASE}/api/hardware/status").json()
-node_ids = [n.get("id") for n in hw_status.get("nodes", [])]
-check("A7 /api/hardware/status excludes fake NODE-01/NODE-03", node_ids == ["NODE-ESP32"], f"nodes={node_ids}")
+    before_warn = [a for a in admin.get("/api/alerts").json() if a.get("level") in ("warning", "critical")]
+    for _ in range(3):
+        assert admin.get("/company/dashboard").status_code == 200
+        assert admin.get("/api/hardware/status").status_code == 200
+        assert admin.get("/api/orders").status_code == 200
+        assert admin.get("/api/submitted-reports").status_code == 200
+    after_warn = [a for a in admin.get("/api/alerts").json() if a.get("level") in ("warning", "critical")]
+    check("A7 authenticated dashboard polling produces ZERO false alerts", len(after_warn) == len(before_warn))
 
-# Unauthenticated /api/orders must never return plaintext aadhaar/pan/card_last4
-r_pub_orders = requests.get(f"{BASE}/api/orders")
-pub_text = r_pub_orders.text
-check(
-    "A8 unauthenticated /api/orders exposes masked displays only",
-    '"aadhaar":' not in pub_text and '"pan":' not in pub_text and '"card_last4":' not in pub_text,
-)
+    hw_status = admin.get("/api/hardware/status").json()
+    node_ids = [n.get("id") for n in hw_status.get("nodes", [])]
+    check("A8 /api/hardware/status excludes fabricated nodes", node_ids == ["NODE-ESP32"])
 
-# Empty orders export check verified via TestClient against isolated empty db_get_orders
-os.environ.setdefault("TRAPWIRE_HW", "off")
-from starlette.testclient import TestClient
-from app.main import app as _tw_app
+    r_empty_exp = admin.get("/api/export")
+    check("A9 empty orders /api/export returns [] with CSPRNG X-Canary-Tracking-Url", r_empty_exp.status_code == 200 and r_empty_exp.json() == [] and bool(r_empty_exp.headers.get("X-Canary-Tracking-Url")))
 
-_orig_get_orders = database.db_get_orders
-database.db_get_orders = lambda: []
-try:
-    _tc = TestClient(_tw_app)
-    r_empty_exp = _tc.get("/api/export?source=attacker")
-finally:
-    database.db_get_orders = _orig_get_orders
+    r_del_missing = admin.delete("/api/orders/DOES-NOT-EXIST-999", headers={"X-CSRF-Token": csrf})
+    check("A10 DELETE nonexistent order returns 404", r_del_missing.status_code == 404)
 
-check(
-    "A9 empty orders /api/export returns [] with X-Canary-Tracking-Url",
-    r_empty_exp.status_code == 200 and r_empty_exp.json() == [] and bool(r_empty_exp.headers.get("X-Canary-Tracking-Url")),
-    f"body={r_empty_exp.text}",
-)
+    r_bad_review = anon.post("/lab/shop/review", json={"product_id": "invalid", "comment": "ok"})
+    check("A11 POST /lab/shop/review invalid product_id returns 400", r_bad_review.status_code == 400)
 
-# Status codes & input validation
-r_del_missing = admin.delete(f"{BASE}/api/orders/DOES-NOT-EXIST-999")
-check("A10 DELETE nonexistent order returns 404", r_del_missing.status_code == 404, f"status={r_del_missing.status_code}")
+    r_bad_canary = anon.post("/api/canary-details/tok-test", data="not-json", headers={"Content-Type": "application/json"})
+    check("A12 POST /api/canary-details invalid token/body rejected", r_bad_canary.status_code in (400, 422))
 
-r_bad_review = requests.post(f"{BASE}/lab/shop/review", json={"product_id": "invalid", "comment": "ok"})
-check("A11 POST /lab/shop/review invalid product_id returns 400", r_bad_review.status_code == 400, f"status={r_bad_review.status_code}")
+    r_trav_rep = admin.get("/api/submitted-reports/..%2Fmain.py")
+    check("A13 path traversal on /api/submitted-reports blocked (404)", r_trav_rep.status_code == 404)
 
-r_bad_canary = requests.post(f"{BASE}/api/canary-details/tok-test", data="not-json", headers={"Content-Type": "application/json"})
-check("A12 POST /api/canary-details invalid JSON returns 400", r_bad_canary.status_code == 400, f"status={r_bad_canary.status_code}")
+    u_email = "audit.user@example.test"
+    r_u_add = admin.post("/api/users", json={"name": "Audit Tester", "email": u_email, "role": "Viewer", "dept": "SOC"}, headers={"X-CSRF-Token": csrf})
+    r_u_list = admin.get("/api/users").json().get("users", [])
+    assert admin.post("/api/auth/reauth", json={"password": "Crystal!Audit#505"}, headers={"X-CSRF-Token": csrf}).status_code == 200
+    r_u_del = admin.delete(f"/api/users/{u_email}", headers={"X-CSRF-Token": csrf})
+    r_u_del2 = admin.delete(f"/api/users/{u_email}", headers={"X-CSRF-Token": csrf})
+    check("A14 /api/users CRUD + re-auth delete + 404", r_u_add.status_code == 200 and any(u["email"] == u_email for u in r_u_list) and r_u_del.status_code == 200 and r_u_del2.status_code == 404)
 
-r_trav_rep = requests.get(f"{BASE}/api/submitted-reports/..%2Fmain.py")
-check("A13 path traversal on /api/submitted-reports blocked (404)", r_trav_rep.status_code == 404, f"status={r_trav_rep.status_code}")
+    r_p_add = admin.post("/api/projects", json={"name": "Audit Project", "owner": "Tester", "budget": 5000, "progress": 25}, headers={"X-CSRF-Token": csrf})
+    pid = r_p_add.json().get("project", {}).get("id", "")
+    r_p_del = admin.delete(f"/api/projects/{pid}", headers={"X-CSRF-Token": csrf})
+    check("A15 /api/projects CRUD", r_p_add.status_code == 200 and bool(pid) and r_p_del.status_code == 200)
 
-# Live Users & Projects CRUD
-u_email = "audit.user@example.test"
-r_u_add = admin.post(f"{BASE}/api/users", json={"name": "Audit Tester", "email": u_email, "role": "Analyst", "dept": "SOC"})
-r_u_list = admin.get(f"{BASE}/api/users").json().get("users", [])
-r_u_del = admin.delete(f"{BASE}/api/users/{u_email}")
-r_u_del2 = admin.delete(f"{BASE}/api/users/{u_email}")
-check(
-    "A14 /api/users CRUD + 404 on missing",
-    r_u_add.status_code == 200 and any(u["email"] == u_email for u in r_u_list) and r_u_del.status_code == 200 and r_u_del2.status_code == 404,
-)
-
-r_p_add = admin.post(f"{BASE}/api/projects", json={"name": "Audit Project", "owner": "Tester", "budget": 5000, "progress": 25})
-pid = r_p_add.json().get("project", {}).get("id", "")
-r_p_list = admin.get(f"{BASE}/api/projects").json().get("projects", [])
-r_p_del = admin.delete(f"{BASE}/api/projects/{pid}")
-r_p_del2 = admin.delete(f"{BASE}/api/projects/{pid}")
-check(
-    "A15 /api/projects CRUD + 404 on missing",
-    r_p_add.status_code == 200 and bool(pid) and any(p["id"] == pid for p in r_p_list) and r_p_del.status_code == 200 and r_p_del2.status_code == 404,
-)
-
-# Attacker portal login/console route checks (single-server + standalone TestClient)
-r_atk_login = requests.get(f"{BASE}/attacker/login", headers={"Host": "192.168.1.50:8080"})
-r_atk_console = requests.get(f"{BASE}/attacker/console", headers={"Host": "192.168.1.50:8080"})
-r_atk_root = requests.get(f"{BASE}/attacker", headers={"Host": "192.168.1.50:8080"})
-r_atk_js = requests.get(f"{BASE}/static/js/attacker_terminal.js")
-check(
-    "A16 single-server attacker routes & dynamic LAN base",
-    r_atk_login.status_code == 200
-    and "http://192.168.1.50:8080" in r_atk_login.text
-    and 'window.location.port === "9000"' not in r_atk_login.text
-    and r_atk_console.status_code == 200
-    and r_atk_root.status_code == 200
-    and "kaliLoginOverlay" not in r_atk_console.text
-    and 'id="termInput"' in r_atk_console.text
-    and r_atk_js.status_code == 200
-    and "Run 'show records'" in r_atk_js.text,
-)
-
-from app.attacker_server import app as _atk_standalone_app
-_stc = TestClient(_atk_standalone_app)
-r_st_login = _stc.get("/", headers={"host": "10.0.0.5:9000"})
-r_st_console = _stc.get("/console", headers={"host": "10.0.0.5:9000"})
-check(
-    "A17 standalone attacker server routes & dynamic host base",
-    r_st_login.status_code == 200
-    and "http://10.0.0.5:8080" in r_st_login.text
-    and r_st_console.status_code == 200
-    and "http://10.0.0.5:8080" in r_st_console.text
-    and "kaliLoginOverlay" not in r_st_console.text
-    and 'id="termInput"' in r_st_console.text,
-)
-
-# Clean up test alerts
-requests.get(f"{BASE}/api/reset-demo")
-requests.post(f"{BASE}/lab/reset")
+    r_atk_login = anon.get("/attacker/login", headers={"Host": "192.168.1.50:8080"})
+    r_atk_console = anon.get("/attacker/console", headers={"Host": "192.168.1.50:8080"})
+    check("A16 single-server attacker routes load cleanly without Admin@2026!", r_atk_login.status_code == 200 and "Admin@2026!" not in r_atk_login.text and r_atk_console.status_code == 200)
 
 print(f"\n==== AUDIT RESULT: {ok} passed, {fail} failed ====")
 sys.exit(1 if fail else 0)

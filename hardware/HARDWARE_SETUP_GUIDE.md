@@ -309,7 +309,7 @@ To demonstrate the complete ecosystem:
 python run_servers.py
 ```
 
-1. **Defender Console**: Open `http://127.0.0.1:8080` (Company Portal). Log in with `admin` / `Admin@2026!`.
+1. **Defender Console**: Open `http://127.0.0.1:8080` (Company Portal). Log in with your provisioned administrator account (`python -m app.provision_admin`).
 2. **Attacker Console**: Open `http://127.0.0.1:9000` in a separate browser window or device.
 3. **Simulate Attack**: On Port 9000, attempt root login or fire the **SQL Injection** / **Canary Trap** exploit.
 4. **Observe Response**:

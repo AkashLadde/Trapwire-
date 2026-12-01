@@ -8,16 +8,20 @@ Verifies that:
   2. Real allowlisted attacks fire hardware frames with full attacker telemetry
      (type, IP, ISP, location, incident ID) and update the virtual OLED mirror.
   3. Silence, mute, and physical BOOT-button acknowledgement still work.
-  4. End-to-end HTTP checks (when the server on 127.0.0.1:8080 is running)
-     confirm the live FastAPI + hardware pipeline behaves identically.
+  4. Authenticated HTTP + hardware pipeline behaves identically end-to-end.
 """
 
+import os
 import queue
+import re
 import sys
+import tempfile
 import time
-import requests
+from pathlib import Path
 
-from app import hardware, state
+from starlette.testclient import TestClient
+
+from app import auth, database, dpb, hardware, lab, main, provision_admin, reports, state
 
 
 def _drain_tx() -> list[str]:
@@ -132,7 +136,6 @@ def run_unit_tests():
         assert len(_alert_frames(_drain_tx())) == 1
     print(f"PASS: All {len(allowlist_samples)} allowlisted attack vectors triggered hardware frames.")
 
-    # Mute, silence, and physical button ack checks
     hardware.set_mute(True)
     assert hardware.status()["muted"] is True
     assert "MUTE|1" in _drain_tx()
@@ -144,7 +147,6 @@ def run_unit_tests():
     assert hardware.status()["alarm_active"] is False
     assert "CLEAR" in _drain_tx()
 
-    # Physical BOOT button acknowledgement must clear alarm and NOT re-trigger hardware
     hardware.process_alert({
         "id": "t-rearm",
         "message": "SQL injection",
@@ -161,63 +163,66 @@ def run_unit_tests():
     print("PASS: Mute, dashboard silence, and physical BOOT-button ack work properly.")
 
 
-def run_live_http_tests(base_url: str = "http://127.0.0.1:8080"):
-    print("=== 4. Live HTTP Integration Test (Attacker Login vs Real Attack) ===")
-    try:
-        r = requests.get(f"{base_url}/api/hardware/status", timeout=2)
-        if r.status_code != 200:
-            print(f"SKIP: Server at {base_url} returned {r.status_code}")
-            return
-    except Exception as exc:
-        print(f"SKIP: Server at {base_url} not reachable ({exc})")
-        return
+def run_isolated_http_tests():
+    print("=== 4. Isolated Authenticated HTTP Integration Test (Attacker Login vs Real Attack) ===")
+    os.environ["TRAPWIRE_ENV"] = "test"
+    os.environ["TRAPWIRE_LAB_MODE"] = "1"
+    os.environ["TRAPWIRE_HW"] = "on"
+    os.environ["TRAPWIRE_SECRET"] = "HwTestSecretKey-0123456789ABCDEF-Test!"
+    os.environ["TRAPWIRE_HASH_SALT"] = "HwTestHashSalt-0123456789ABCDEF-Test!"
 
-    requests.get(f"{base_url}/api/reset-demo", timeout=5)
-    requests.post(f"{base_url}/lab/reset", timeout=5)
-    time.sleep(0.2)
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        database.DB_PATH = str(tp / "hw_test.db")
+        database.DB_ENGINE = "sqlite"
+        database.get_mysql_connection = lambda: None
+        lab.LAB_DB_PATH = tp / "hw_lab.db"
+        dpb.DPB_STORAGE = tp / "dpb"
+        reports.SUBMITTED_REPORTS_DIR = tp / "reps"
+        state.reset_all()
+        hardware.reset()
+        lab.reset_detection_state()
+        auth.reset_rate_limiter()
+        database.init_db()
+        lab.init_lab_db()
 
-    # 1) Simulate attacker login attempt & login success -> ZERO hardware triggers
-    requests.post(f"{base_url}/api/attacker-session-event", json={
-        "event": "terminal_login_attempt",
-        "user": "root",
-        "password_attempt": "wrong",
-    }, timeout=5)
-    requests.post(f"{base_url}/api/attacker-session-event", json={
-        "event": "terminal_login_success",
-        "user": "root",
-        "password_attempt": "toor",
-    }, timeout=5)
-    time.sleep(0.3)
+        provision_admin.provision_user("hw_op", "hwop@example.test", "Cobalt!Siren#991", role="Administrator")
+        tc = TestClient(main.app)
 
-    hw_after_login = requests.get(f"{base_url}/api/hardware/status", timeout=5).json()
-    assert hw_after_login["active_alarm"] is False, f"Alarm fired on login! {hw_after_login}"
-    assert hw_after_login["hardware"]["attack_count"] == 0, f"attack_count incremented on login! {hw_after_login}"
-    assert hw_after_login["hardware"]["mirror"]["frame"] is None, f"OLED frame shown on login! {hw_after_login}"
-    print("PASS: Live HTTP attacker login left ESP32 hardware completely silent (attack_count=0, mirror=None).")
+        # Unauthenticated hardware status MUST be rejected
+        assert tc.get("/api/hardware/status").status_code == 401
 
-    # 2) Simulate an actual attack (SQLi against lab endpoint) -> hardware fires
-    r_atk = requests.get(
-        f"{base_url}/lab/shop/product",
-        params={"id": "-1 UNION SELECT id, username, password, role FROM lab_users-- "},
-        timeout=5,
-    )
-    assert r_atk.status_code == 200
-    time.sleep(0.4)
+        login_page = tc.get("/company/login")
+        m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', login_page.text)
+        csrf = m.group(1) if m else ""
+        r_log = tc.post("/api/login", json={"username": "hw_op", "password": "Cobalt!Siren#991"}, headers={"X-CSRF-Token": csrf})
+        assert r_log.status_code == 200
+        csrf = r_log.json()["csrf_token"]
 
-    hw_after_attack = requests.get(f"{base_url}/api/hardware/status", timeout=5).json()
-    assert hw_after_attack["active_alarm"] is True, f"Alarm did not fire on attack! {hw_after_attack}"
-    assert hw_after_attack["hardware"]["attack_count"] >= 1, f"attack_count not incremented on attack! {hw_after_attack}"
-    frame = hw_after_attack["hardware"]["mirror"]["frame"]
-    assert frame is not None and frame["type"] == "SQL INJECTION", f"Unexpected OLED frame: {frame}"
-    print("PASS: Live HTTP SQLi attack triggered hardware alarm and OLED display:", frame["type"])
+        # Start TestClient lifespan to launch dispatcher thread cleanly
+        with tc:
+            tc.post("/api/attacker-session-event", json={"event": "terminal_login_attempt", "user": "root", "password_attempt": "wrong"})
+            tc.post("/api/attacker-session-event", json={"event": "terminal_login_success", "user": "root"})
+            time.sleep(0.2)
 
-    # Clean up demo state after test
-    requests.get(f"{base_url}/api/reset-demo", timeout=5)
-    requests.post(f"{base_url}/lab/reset", timeout=5)
+            hw_after_login = tc.get("/api/hardware/status").json()
+            assert hw_after_login["active_alarm"] is False
+            assert hw_after_login["hardware"]["attack_count"] == 0
+            assert hw_after_login["hardware"]["mirror"]["frame"] is None
+            print("PASS: Authenticated HTTP check confirmed ZERO alarm on attacker login events.")
+
+            r_atk = tc.get("/lab/shop/product", params={"id": "-1 UNION SELECT id, username, password, role FROM lab_users-- "})
+            assert r_atk.status_code == 200
+            time.sleep(0.35)
+
+            hw_after_attack = tc.get("/api/hardware/status").json()
+            assert hw_after_attack["active_alarm"] is True
+            assert hw_after_attack["hardware"]["attack_count"] >= 1
+            assert hw_after_attack["hardware"]["mirror"]["frame"]["type"] == "SQL INJECTION"
+            print("PASS: Live SQLi attack triggered hardware alarm & OLED frame.")
 
 
 if __name__ == "__main__":
     run_unit_tests()
-    run_live_http_tests()
+    run_isolated_http_tests()
     print("\nALL HARDWARE TRIGGERING TESTS PASSED.")
-

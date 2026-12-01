@@ -533,7 +533,7 @@
         <span id="errorMessage">Invalid Operator Passphrase. Intrusion attempt logged to SOC.</span>
       </div>
 
-      <form id="atkLoginForm" onsubmit="handleOperatorLogin(event)">
+      <form id="atkLoginForm">
         
         <!-- Operator ID -->
         <div class="atk-input-group">
@@ -551,12 +551,12 @@
         <div class="atk-input-group">
           <label for="opPassword">
             <span>Passphrase Key</span>
-            <span>[DEFAULT: toor]</span>
+            <span>[LAB SANDBOX]</span>
           </label>
           <div class="atk-input-wrapper">
             <span class="atk-input-prefix-icon">🔑</span>
-            <input type="password" id="opPassword" class="atk-input password-input" value="toor" autocomplete="current-password" placeholder="Enter passkey" required>
-            <button type="button" class="toggle-pass-btn" onclick="togglePasswordVisibility()" title="Toggle visibility">
+            <input type="password" id="opPassword" class="atk-input password-input" value="" autocomplete="current-password" placeholder="Enter passkey" required>
+            <button type="button" class="toggle-pass-btn" id="togglePassVisBtn" title="Toggle visibility">
               <svg id="eyeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px;">
                 <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
               </svg>
@@ -564,16 +564,16 @@
           </div>
         </div>
 
-        <!-- Quick Credential Selector -->
-        <div class="atk-quick-title">⚡ Preset Operator Credentials</div>
+        <!-- Quick Credential Selector (strictly synthetic lab operator aliases) -->
+        <div class="atk-quick-title">⚡ Preset Sandbox Operator Aliases</div>
         <div class="atk-quick-grid">
-          <button type="button" class="atk-quick-chip" onclick="fillCreds('root', 'toor')">
+          <button type="button" class="atk-quick-chip" data-user="root" data-pass="toor">
             <b>root / toor</b>
-            <span>Superuser Access</span>
+            <span>Sandbox Root Alias</span>
           </button>
-          <button type="button" class="atk-quick-chip" onclick="fillCreds('kali', 'kali')">
+          <button type="button" class="atk-quick-chip" data-user="kali" data-pass="kali">
             <b>kali / kali</b>
-            <span>Standard Pentester</span>
+            <span>Sandbox Pentester Alias</span>
           </button>
         </div>
 
@@ -596,7 +596,7 @@
 
   </div>
 
-  <script>
+  <script nonce="{{ csp_nonce|default('') }}">
     const SERVER_TARGET_API_BASE = {{ target_api_base|tojson if target_api_base is defined else '""' }};
     const SERVER_CONSOLE_URL = {{ console_url|tojson if console_url is defined else '""' }};
     const TARGET_API_BASE = (SERVER_TARGET_API_BASE && String(SERVER_TARGET_API_BASE).replace(/\/+$/, "")) || window.location.origin;
@@ -648,22 +648,20 @@
     })();
 
     // Toggle Password Visibility
-    function togglePasswordVisibility() {
+    document.getElementById("togglePassVisBtn")?.addEventListener("click", () => {
       const passInput = document.getElementById("opPassword");
-      if (passInput.type === "password") {
-        passInput.type = "text";
-      } else {
-        passInput.type = "password";
-      }
-    }
+      if (passInput) passInput.type = passInput.type === "password" ? "text" : "password";
+    });
 
-    // Fill Quick Credentials (silent UI action)
-    function fillCreds(u, p) {
-      document.getElementById("opUsername").value = u;
-      document.getElementById("opPassword").value = p;
-      const banner = document.getElementById("errorBanner");
-      banner.style.display = "none";
-    }
+    document.querySelectorAll(".atk-quick-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const u = chip.getAttribute("data-user") || "";
+        const p = chip.getAttribute("data-pass") || "";
+        document.getElementById("opUsername").value = u;
+        document.getElementById("opPassword").value = p;
+        document.getElementById("errorBanner").style.display = "none";
+      });
+    });
 
     // Notify Company SOC telemetry feed (hardware stays silent on login events)
     async function notifyCompanyServer(event_name, data = {}) {
@@ -683,7 +681,7 @@
     }
 
     // Handle Operator Login (silent — no browser alarm/audio or ESP32 buzzer/LED on login)
-    async function handleOperatorLogin(e) {
+    document.getElementById("atkLoginForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const user = (document.getElementById("opUsername").value || "root").trim();
       const pass = (document.getElementById("opPassword").value || "").trim();
@@ -695,20 +693,19 @@
       const btnText = document.getElementById("btnText");
 
       banner.style.display = "none";
-      bootText.innerHTML = "AUTH_VERIFY: Inspecting operator hash &amp; security token...";
+      bootText.textContent = "AUTH_VERIFY: Inspecting operator hash & security token...";
       bootBar.style.width = "75%";
       btn.disabled = true;
       btnText.textContent = "Authenticating...";
 
       const validCreds = (user === "root" && (pass === "toor" || pass === "root")) ||
                          (user === "kali" && (pass === "kali" || pass === "toor")) ||
-                         (user === "admin" && (pass === "Admin@2026!" || pass === "admin123" || pass === "toor")) ||
                          (pass === "toor" || pass === "kali");
 
       if (!validCreds) {
         bootBar.style.width = "100%";
         bootBar.style.background = "#EF4444";
-        bootText.innerHTML = `<span style="color:#EF4444;font-weight:700;">⛔ AUTHENTICATION REJECTED: Invalid passphrase for '${user}'</span>`;
+        bootText.textContent = `AUTHENTICATION REJECTED: Invalid passphrase for '${user}'`;
         errorMsg.textContent = `Access denied for '${user}'. Attempt logged to Company SOC.`;
         banner.style.display = "flex";
 
@@ -717,7 +714,6 @@
 
         notifyCompanyServer("terminal_login_attempt", {
           user: user,
-          password_attempt: pass || "[empty]",
           tool: "Kali Operator Login Portal"
         });
         return;
@@ -725,7 +721,7 @@
 
       bootBar.style.width = "100%";
       bootBar.style.background = "linear-gradient(90deg, #10B981, #00E5FF)";
-      bootText.innerHTML = `<span style="color:#10B981;font-weight:700;">✓ OPERATOR AUTHENTICATED: Launching TRAPWIRE Offensive Console...</span>`;
+      bootText.textContent = "OPERATOR AUTHENTICATED: Launching TRAPWIRE Offensive Console...";
       btnText.textContent = "Session Granted...";
 
       sessionStorage.setItem("kali_authenticated", "true");
@@ -733,14 +729,13 @@
 
       await notifyCompanyServer("terminal_login_success", {
         user: user,
-        password_attempt: pass,
         tool: "Kali Pentest Operator Portal"
       });
 
       setTimeout(() => {
         window.location.href = resolveConsoleUrl();
       }, 250);
-    }
+    });
 
     // Bind dynamic Admin Gateway URL and Target label at runtime
     (function adaptLinks() {

@@ -12,17 +12,23 @@ Usage:
 =====================================================================================
 """
 
-import sys
-import time
-import socket
-import threading
 import argparse
+import os
+import socket
+import sys
+import threading
+import time
 import requests
 
 DEFAULT_SERVER = "http://127.0.0.1:8080"
 NODE_ID = "PI-HONEYPOT-01"
 LOCATION = "Optional Edge Node"
 START_TIME = time.time()
+
+
+def _ingest_headers() -> dict:
+    tok = os.getenv("TRAPWIRE_HW_INGEST_TOKEN", "").strip()
+    return {"X-Hardware-Token": tok} if tok else {}
 
 
 def report_threat(server_url: str, port: int, service_name: str, client_ip: str, raw_payload: str = ""):
@@ -35,13 +41,12 @@ def report_threat(server_url: str, port: int, service_name: str, client_ip: str,
         "port": port,
         "attacker_ip": client_ip,
         "raw_payload": raw_payload[:100],
-        "timestamp": time.time(),
         "level": "critical" if port in (2222, 2323) else "warning"
     }
     
     print(f"\n[🚨 PHYSICAL HONEYPOT HIT] Service: {service_name} (Port {port}) | Attacker: {client_ip}")
     try:
-        resp = requests.post(url, json=payload, timeout=2)
+        resp = requests.post(url, json=payload, headers=_ingest_headers(), timeout=2)
         if resp.ok:
             print(f"  └── Telemetry dispatched to TrapWire SOC: HTTP {resp.status_code}")
     except Exception as e:
@@ -95,7 +100,7 @@ def send_heartbeat(server_url: str):
                 "uptime_seconds": elapsed,
                 "services": ["Bait-SSH:2222", "Bait-Telnet:2323", "Bait-Modbus:5020"]
             }
-            requests.post(url, json=payload, timeout=2)
+            requests.post(url, json=payload, headers=_ingest_headers(), timeout=2)
         except Exception:
             pass
         time.sleep(10)

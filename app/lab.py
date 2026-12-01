@@ -72,16 +72,21 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import requests
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from app import state
+from app import security, state
 
 # --------------------------------------------------------------------------
 # Configuration & paths
 # --------------------------------------------------------------------------
 
-LAB_ENABLED = os.getenv("TRAPWIRE_LAB_MODE", "1") != "0"
+LAB_ENABLED = security.is_lab_enabled()
+
+
+def _require_lab_enabled() -> None:
+    if not security.is_lab_enabled():
+        raise HTTPException(status_code=404, detail="Honeypot lab endpoints are disabled in this environment.")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 LAB_DB_PATH = Path(os.getenv("TRAPWIRE_LAB_DB", str(BASE_DIR / "honeypot_lab.db")))
@@ -278,6 +283,13 @@ _SKIP_INSPECT_PREFIXES = (
     "/api/report",
     "/api/reset-demo",
     "/api/logout",
+    "/api/login",
+    "/api/auth",
+    "/api/security",
+    "/api/privacy",
+    "/api/incidents",
+    "/api/canary-tokens",
+    "/healthz",
     "/company",
     "/dpb",
     "/favicon.ico",
@@ -317,6 +329,8 @@ async def emit(attack_type: str, ip: str, endpoint: str, payload: str = "",
     """
     _bump(attack_type, confirmed)
     now = time.time()
+    if len(_last_alert) > 2000:
+        _last_alert.clear()
     key = (ip, attack_type, confirmed)
     if now - _last_alert.get(key, 0) < ALERT_THROTTLE_SECONDS:
         return None
@@ -377,12 +391,14 @@ async def inspect_http_request(request: Request):
     (path + query string). Skips defender polling, static assets, and
     authenticated non-suspicious admin sessions to prevent false positives."""
     try:
+        if not security.is_lab_enabled():
+            return
         path = request.url.path
         if path == "/" or path.startswith(_SKIP_INSPECT_PREFIXES):
             return
         try:
             sess = request.session
-            if sess.get("authenticated") and not sess.get("suspicious"):
+            if sess.get("sid"):
                 return
         except Exception:
             pass
@@ -405,7 +421,10 @@ async def inspect_http_request(request: Request):
 
 
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else "127.0.0.1"
+    return security.get_client_ip(request)
+
+
+MAX_STORED_REVIEWS_PER_PRODUCT = 50
 
 
 # --------------------------------------------------------------------------
@@ -417,13 +436,14 @@ _PAGE_HEAD = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;">
 <p style="background:#7f1d1d;padding:8px;border-radius:6px;">
 ⚠️ TRAPWIRE LAB — deliberately vulnerable DECOY shop. All data is synthetic.
-Localhost training use only.</p>
+Localhost / isolated training use only.</p>
 """
 
 
 @router.get("/lab/", response_class=HTMLResponse)
 @router.get("/lab", response_class=HTMLResponse)
 def lab_index():
+    _require_lab_enabled()
     return _PAGE_HEAD + """
 <h1>TRAPWIRE Lab Shop — Attack Surface</h1>
 <ul>
@@ -449,12 +469,14 @@ no attacker console needed.</p>
 async def lab_product_by_id(request: Request, id: str = "1"):
     """DELIBERATELY VULNERABLE: `id` is concatenated straight into SQL.
     Runs ONLY against honeypot_lab.db (decoy data)."""
+    _require_lab_enabled()
     ip = _client_ip(request)
+    id = (id or "")[:300]
     query = ("SELECT id, name, price, description FROM lab_products "
              f"WHERE id = {id}")  # <-- the vulnerability (decoy DB only)
     conn = _lab_conn()
     try:
-        rows = [dict(r) for r in conn.execute(query).fetchall()]
+        rows = [dict(r) for r in conn.execute(query).fetchall()[:25]]
         error = None
     except Exception as e:
         rows, error = [], str(e)
@@ -474,12 +496,14 @@ async def lab_product_by_id(request: Request, id: str = "1"):
 @router.get("/lab/shop/search")
 async def lab_search(request: Request, q: str = ""):
     """DELIBERATELY VULNERABLE: `q` is concatenated into a LIKE query."""
+    _require_lab_enabled()
     ip = _client_ip(request)
+    q = (q or "")[:300]
     query = ("SELECT id, name, price, description FROM lab_products "
              f"WHERE name LIKE '%{q}%'")  # <-- the vulnerability (decoy DB only)
     conn = _lab_conn()
     try:
-        rows = [dict(r) for r in conn.execute(query).fetchall()]
+        rows = [dict(r) for r in conn.execute(query).fetchall()[:25]]
         error = None
     except Exception as e:
         rows, error = [], str(e)
@@ -498,8 +522,8 @@ async def lab_search(request: Request, q: str = ""):
 
 @router.post("/lab/shop/review")
 async def lab_add_review(request: Request):
-    """Stores a product review EXACTLY as submitted (no encoding) — the
-    stored-XSS vulnerability. Reviews live only in the decoy lab DB."""
+    """Stores a product review in the isolated decoy DB (size-capped)."""
+    _require_lab_enabled()
     try:
         body = await request.json()
         if not isinstance(body, dict):
@@ -511,12 +535,21 @@ async def lab_add_review(request: Request):
         product_id = int(body.get("product_id", 1))
     except (TypeError, ValueError):
         return JSONResponse({"error": "product_id must be an integer"}, status_code=400)
-    author = str(body.get("author", "anonymous"))
-    comment = str(body.get("comment", ""))
+    author = str(body.get("author", "anonymous"))[:80]
+    comment = str(body.get("comment", ""))[:500]
     ip = _client_ip(request)
 
     conn = _lab_conn()
     try:
+        count_row = conn.execute(
+            "SELECT COUNT(*) AS c FROM lab_reviews WHERE product_id = ?", (product_id,)
+        ).fetchone()
+        if count_row and count_row["c"] >= MAX_STORED_REVIEWS_PER_PRODUCT:
+            conn.execute(
+                "DELETE FROM lab_reviews WHERE id IN "
+                "(SELECT id FROM lab_reviews WHERE product_id = ? ORDER BY id ASC LIMIT 1)",
+                (product_id,),
+            )
         conn.execute(
             "INSERT INTO lab_reviews(product_id, author, comment, created_at) VALUES (?,?,?,?)",
             (product_id, author, comment, time.time()),
@@ -537,7 +570,8 @@ async def lab_add_review(request: Request):
 @router.get("/lab/shop/product-page/{product_id}", response_class=HTMLResponse)
 async def lab_product_page(product_id: int):
     """Renders reviews WITHOUT output encoding — stored payloads execute
-    here in the viewer's browser. That is the vulnerability being taught."""
+    here in the viewer's browser. Isolated decoy training endpoint only."""
+    _require_lab_enabled()
     conn = _lab_conn()
     try:
         product = conn.execute(
@@ -561,6 +595,7 @@ async def lab_product_page(product_id: int):
 @router.get("/lab/shop/search-page", response_class=HTMLResponse)
 async def lab_search_page(request: Request, q: str = ""):
     """Reflects `q` into the page WITHOUT encoding — reflected XSS."""
+    _require_lab_enabled()
     ip = _client_ip(request)
     if "xss" in inspect_text(q):
         await emit("xss", ip, "/lab/shop/search-page", payload=q, confirmed=False,
@@ -583,8 +618,11 @@ async def lab_customer(request: Request, customer_id: int):
     """DELIBERATELY VULNERABLE: no authentication or ownership check at all.
     Changing the id returns somebody else's (decoy) record — classic IDOR.
     Enumeration of several ids from one IP is flagged as confirmed."""
+    _require_lab_enabled()
     ip = _client_ip(request)
     now = time.time()
+    if len(_idor_seen) > 1000:
+        _idor_seen.clear()
     seen = _idor_seen.setdefault(ip, {})
     seen = {k: v for k, v in seen.items() if now - v < 60}
     seen[customer_id] = now
@@ -617,6 +655,7 @@ async def lab_download(request: Request, name: str = "readme.txt"):
     """DELIBERATELY VULNERABLE join of `name` onto the public folder, so
     ../ really traverses — but the result is CLAMPED to lab_sandbox/:
     only decoy files can ever be served; escaping the lab is blocked."""
+    _require_lab_enabled()
     ip = _client_ip(request)
     decoded = unquote(name)
     target = Path(os.path.normpath(os.path.join(str(SANDBOX_PUBLIC), decoded)))
@@ -654,6 +693,7 @@ async def lab_download(request: Request, name: str = "readme.txt"):
 def lab_internal_metadata():
     """Decoy 'cloud metadata' — meant to be reachable only server-side.
     Contains honeytoken credentials, nothing real."""
+    _require_lab_enabled()
     return JSONResponse({
         "instance": "trapwire-decoy-instance",
         "region": "ap-south-1-decoy",
@@ -672,6 +712,7 @@ async def lab_fetch(request: Request, url: str = ""):
     with a hard allow-list seat-belt: only this server's own /lab/internal/*
     endpoints on 127.0.0.1 may actually be fetched. Everything else is
     blocked and logged — including real cloud-metadata addresses."""
+    _require_lab_enabled()
     ip = _client_ip(request)
     parsed = urlparse(url or "")
     host = (parsed.hostname or "").lower()
@@ -699,7 +740,13 @@ async def lab_fetch(request: Request, url: str = ""):
     # Fetch in a worker thread: a blocking call here would freeze the event
     # loop and the server could never answer its own internal request.
     try:
-        resp = await asyncio.to_thread(requests.get, url, timeout=3)
+        resp = await asyncio.to_thread(
+            requests.get,
+            url,
+            timeout=3,
+            allow_redirects=False,
+            proxies={"http": None, "https": None},
+        )
         body = resp.json()
     except Exception as e:
         return JSONResponse({"error": f"fetch failed: {e}"}, status_code=502)
@@ -714,8 +761,9 @@ async def lab_fetch(request: Request, url: str = ""):
 
 @router.get("/lab/detection-stats")
 def lab_stats():
+    _require_lab_enabled()
     return JSONResponse({
-        "lab_enabled": LAB_ENABLED,
+        "lab_enabled": security.is_lab_enabled(),
         "detection": "server-side (works with curl / Burp / sqlmap / ZAP — no attacker console needed)",
         "stats": STATS,
         "note": "probes = signature seen in a real request; confirmed = payload actually succeeded against the decoy layer",
@@ -725,6 +773,7 @@ def lab_stats():
 @router.post("/lab/reset")
 def lab_reset():
     """Restore the lab to a clean demo state."""
+    _require_lab_enabled()
     reset_detection_state()
     if LAB_DB_PATH.exists():
         LAB_DB_PATH.unlink()

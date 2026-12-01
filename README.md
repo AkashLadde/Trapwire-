@@ -38,8 +38,14 @@ Make sure the `pymysql` driver is installed (it's in `requirements.txt`) and MyS
 is running, then set the connection via env vars (see `.env.example`):
 
 ```bash
-export MYSQL_HOST=localhost MYSQL_USER=trapwire MYSQL_PASSWORD=strongpass MYSQL_DATABASE=trapwire_db
+export MYSQL_HOST=localhost MYSQL_USER=trapwire_svc MYSQL_PASSWORD="<your-mysql-password>" MYSQL_DATABASE=trapwire_db
 uvicorn app.main:app --port 8080
+```
+
+Provision your initial Administrator account before logging in (zero default passwords exist):
+
+```bash
+python -m app.provision_admin --username socadmin --email admin@company.local --role Administrator --enable-mfa
 ```
 
 On startup the log must show `Connected to MySQL Server ...`. If it says
@@ -89,8 +95,7 @@ of exactly what the hardware would display. Full build + flashing guide:
      installed, nothing persists. This then triggers a FINAL/updated report
      with full attribution, also submitted and acknowledged.
 3. Open the Company Portal (`/company/login`) in a separate/incognito
-   session and log in normally with `admin` / `Admin@2026!` on the first try
-   (no honeypot flag).
+   session and log in using your provisioned Administrator credentials (`python -m app.provision_admin`) + MFA OTP if enabled.
    - Go to the Security Center tab — live alerts (brute-force detected,
      honeypot served, canary triggered, device fingerprint captured) plus
      an "Auto-Submitted Reports" list, each with a download link and a
