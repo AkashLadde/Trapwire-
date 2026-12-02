@@ -212,12 +212,13 @@ jobs:
             -e MYSQL_HOST=127.0.0.1 -e MYSQL_USER=trapwire -e MYSQL_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci \
             -e TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18090 trapwire:ci-scan
           hz_code="000"
-          for i in $(seq 1 15); do
-            hz_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz || echo "000")
-            if [ "$hz_code" != "000" ]; then break; fi
+          for i in $(seq 1 20); do
+            hz_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz) || true
+            if [ -n "$hz_code" ] && [ "$hz_code" != "000" ]; then break; fi
             sleep 1
           done
-          test "$hz_code" = "503"
+          echo "tw-ci-prod healthz HTTP status: $hz_code"
+          if [ "$hz_code" != "503" ]; then docker logs tw-ci-prod || true; exit 1; fi
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/lab)" = "404"
           docker rm -f tw-ci-prod
 
@@ -225,7 +226,7 @@ jobs:
           docker run -d --name tw-ci-mysql --network tw-ci-net \
             -e MYSQL_ROOT_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci mysql:8.0
           for i in $(seq 1 30); do
-            if docker exec tw-ci-mysql mysqladmin ping -h localhost -pCiVault!88xQ_2026_M9 --silent; then break; fi
+            if docker exec tw-ci-mysql mysqladmin ping -h 127.0.0.1 -P 3306 -u root '-pCiVault!88xQ_2026_M9' --silent; then break; fi
             sleep 2
           done
           docker run -d --name tw-ci-prod-live --network tw-ci-net -p 127.0.0.1:18091:8080 \
@@ -235,10 +236,14 @@ jobs:
             -e TRAPWIRE_AUDIT_HMAC_KEY=ci-container-audit-hmac-0123456789abcdef \
             -e MYSQL_HOST=tw-ci-mysql -e MYSQL_PORT=3306 -e MYSQL_USER=root -e MYSQL_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci \
             -e TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18091 trapwire:ci-scan
-          for i in $(seq 1 15); do
-            if curl -fsS http://127.0.0.1:18091/healthz | grep -q '"db_engine":"mysql"'; then break; fi
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18091/healthz | grep -q '"db_ok":true'; then break; fi
             sleep 2
           done
+          if ! curl -fsS http://127.0.0.1:18091/healthz | grep -q '"db_engine":"mysql"'; then
+            docker logs tw-ci-prod-live || true
+            exit 1
+          fi
           curl -fsS http://127.0.0.1:18091/healthz | grep -q '"lab_enabled":false'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/api/orders)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/lab)" = "404"
