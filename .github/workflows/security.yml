@@ -272,10 +272,31 @@ jobs:
         with:
           scan-type: image
           image-ref: trapwire:ci-scan
-          format: table
-          exit-code: "1"
+          format: json
+          output: reports/trivy-image.json
+          exit-code: "0"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+      - name: Enforce Trivy CRITICAL/HIGH Container Gate
+        run: |
+          python - << 'PYEOF'
+          import json
+          data = json.load(open("reports/trivy-image.json"))
+          hits = []
+          for r in data.get("Results", []):
+              tgt = r.get("Target", "")
+              for v in r.get("Vulnerabilities", []) or []:
+                  pkg = v.get("PkgName", "")
+                  inst = v.get("InstalledVersion", "")
+                  fix = v.get("FixedVersion", "")
+                  vid = v.get("VulnerabilityID", "")
+                  sev = v.get("Severity", "")
+                  msg = f"{tgt} | {pkg}=={inst} fix={fix} | {vid} ({sev})"
+                  print(f"::error title=Trivy {sev}::{msg}")
+                  hits.append(msg)
+          print(f"Total fixable CRITICAL/HIGH image CVEs: {len(hits)}")
+          raise SystemExit(1 if hits else 0)
+          PYEOF
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
