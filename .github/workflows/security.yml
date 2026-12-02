@@ -302,7 +302,8 @@ jobs:
                       fix = v.get("FixedVersion", "")
                       vid = v.get("VulnerabilityID", "")
                       sev = v.get("Severity", "")
-                      msg = f"{rpt} | {tgt} | {pkg}=={inst} fix={fix} | {vid} ({sev})"
+                      ppath = v.get("PkgPath", "")
+                      msg = f"{rpt} | {tgt} | {pkg}=={inst} ({ppath}) fix={fix} | {vid} ({sev})"
                       print(f"::error title=Trivy {sev}::{msg}")
                       hits.append(msg)
           print(f"Total fixable CRITICAL/HIGH image CVEs (prod+honeypot): {len(hits)}")
