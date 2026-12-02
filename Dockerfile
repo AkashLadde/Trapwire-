@@ -9,12 +9,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create non-privileged runtime user & group before copying application files
-RUN groupadd --gid 10001 trapwire && \
+# Apply latest Debian security patches and create non-privileged runtime user & group
+RUN apt-get update && \
+    apt-get dist-upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 trapwire && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin trapwire
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=trapwire:trapwire app/ ./app/
 COPY --chown=trapwire:trapwire templates/ ./templates/

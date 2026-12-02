@@ -10,11 +10,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /labapp
 
-RUN groupadd --gid 10002 trapwire_lab && \
+RUN apt-get update && \
+    apt-get dist-upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10002 trapwire_lab && \
     useradd --uid 10002 --gid 10002 --create-home --shell /usr/sbin/nologin trapwire_lab
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
 # Copy only isolated lab/attacker modules — NO production database credentials or secrets
 COPY --chown=trapwire_lab:trapwire_lab app/__init__.py app/security.py app/attacker_server.py app/lab.py ./app/
