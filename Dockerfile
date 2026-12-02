@@ -17,8 +17,9 @@ RUN apt-get update && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin trapwire
 
 COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir -r requirements.txt && \
+    python -m pip uninstall -y pip setuptools wheel && \
+    rm -rf /usr/local/lib/python3.*/ensurepip /root/.cache /tmp/*
 
 COPY --chown=trapwire:trapwire app/ ./app/
 COPY --chown=trapwire:trapwire templates/ ./templates/

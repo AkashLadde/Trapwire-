@@ -251,8 +251,6 @@ jobs:
 
           # 3. Confirm honeypot image has zero database.py/auth.py/prod secrets baked in
           docker run --rm --entrypoint python trapwire-honeypot:ci-scan -c "import os; assert not os.path.exists('app/database.py') and not os.path.exists('app/auth.py')"
-          st_hits=$(docker run --rm --entrypoint sh trapwire:ci-scan -c "grep -rn '70\.3\.0' /usr /var /etc /root /app 2>/dev/null | head -n 15 | tr '\n' ' '" || true)
-          echo "::notice title=Grep 70.3.0 in container::$st_hits"
       - name: Run Trivy Filesystem & Container Vulnerability Scans + SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -298,9 +296,6 @@ jobs:
               data = json.load(open(rpt))
               for r in data.get("Results", []):
                   tgt = r.get("Target", "")
-                  st_pkgs = [p for p in (r.get("Packages") or []) if "setuptools" in str(p).lower()]
-                  if st_pkgs:
-                      print(f"::notice title=Trivy Packages ({rpt})::{json.dumps(st_pkgs)[:500]}")
                   for v in r.get("Vulnerabilities", []) or []:
                       pkg = v.get("PkgName", "")
                       inst = v.get("InstalledVersion", "")
