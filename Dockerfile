@@ -17,7 +17,7 @@ RUN apt-get update && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin trapwire
 
 COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --upgrade pip && \
+RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
     pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=trapwire:trapwire app/ ./app/
