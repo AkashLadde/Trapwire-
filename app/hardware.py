@@ -77,7 +77,12 @@ from app import state
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
-HW_ENABLED = os.getenv("TRAPWIRE_HW", "auto").lower() not in ("0", "off", "false", "no")
+def is_hw_enabled() -> bool:
+    """Evaluate TRAPWIRE_HW dynamically at runtime so toggles/tests always reflect active env."""
+    return os.getenv("TRAPWIRE_HW", "auto").strip().lower() not in ("0", "off", "false", "no")
+
+
+HW_ENABLED = is_hw_enabled()
 HW_URL = os.getenv("TRAPWIRE_HW_URL", "").strip().rstrip("/")
 HW_PORT = os.getenv("TRAPWIRE_HW_PORT", "").strip()
 HW_BAUD = int(os.getenv("TRAPWIRE_HW_BAUD", "115200"))
@@ -216,7 +221,9 @@ def start(loop: asyncio.AbstractEventLoop,
           alert_sink: Optional[Callable] = None,
           geo_resolver: Optional[Callable[[str], dict]] = None):
     """Start the dispatcher + transport threads (idempotent)."""
-    global _LOOP, _ALERT_SINK, _GEO_RESOLVER, _started
+    global _LOOP, _ALERT_SINK, _GEO_RESOLVER, _started, HW_ENABLED
+    HW_ENABLED = is_hw_enabled()
+    _set(enabled=HW_ENABLED)
     _LOOP, _ALERT_SINK, _GEO_RESOLVER = loop, alert_sink, geo_resolver
     if _started or not HW_ENABLED:
         return
@@ -231,7 +238,7 @@ def start(loop: asyncio.AbstractEventLoop,
 
 def notify(alert: dict):
     """Hand an alert to the hardware. Never raises, never blocks."""
-    if not HW_ENABLED:
+    if not is_hw_enabled():
         return
     try:
         meta = alert.get("meta") or {}
@@ -266,13 +273,14 @@ def reset():
     silence(by="reset")
     _last_frame_line = None
     _dedupe.clear()
-    _set(attack_count=0, frames_sent=0)
+    _set(enabled=is_hw_enabled(), attack_count=0, frames_sent=0)
 
 
 def status() -> dict:
     now = time.time()
     with _lock:
         s = dict(_STATUS)
+        s["enabled"] = is_hw_enabled()
         frame = dict(_MIRROR["frame"]) if _MIRROR["frame"] else None
         since = _MIRROR["since"]
         # a warning/report screen times out -> latched attack screen or idle
@@ -585,6 +593,7 @@ def _serial_transport():
 
 def _wifi_transport():
     session = requests.Session()
+    session.trust_env = False
     last_ping, was_connected = 0.0, False
     while True:
         try:

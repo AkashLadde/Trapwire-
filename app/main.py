@@ -679,6 +679,32 @@ async def broadcast_alert(alert: dict):
         if ws in state.ADMIN_SOCKETS:
             state.ADMIN_SOCKETS.remove(ws)
         state.ADMIN_SOCKET_SESSIONS.pop(ws, None)
+        state.ADMIN_SOCKET_USERS.pop(ws, None)
+
+
+async def _close_revoked_sockets(
+    session_id_hash: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> int:
+    """Immediately close active WebSocket streams whose session or user was revoked/locked/changed."""
+    target_sid_hashed = session_id_hash
+    closed = 0
+    for ws in list(state.ADMIN_SOCKETS):
+        raw_sid = state.ADMIN_SOCKET_SESSIONS.get(ws)
+        ws_uid = state.ADMIN_SOCKET_USERS.get(ws)
+        sid_match = bool(target_sid_hashed and raw_sid and security.hash_token(raw_sid) == target_sid_hashed)
+        uid_match = bool(user_id is not None and ws_uid == user_id)
+        if sid_match or uid_match or not auth.is_websocket_session_still_valid(raw_sid, permission="alerts:read"):
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
+            if ws in state.ADMIN_SOCKETS:
+                state.ADMIN_SOCKETS.remove(ws)
+            state.ADMIN_SOCKET_SESSIONS.pop(ws, None)
+            state.ADMIN_SOCKET_USERS.pop(ws, None)
+            closed += 1
+    return closed
 
 
 lab.configure(alert_sink=broadcast_alert, report_sink=auto_submit_report)
@@ -1076,11 +1102,12 @@ async def api_login_mfa(request: Request, body: MfaVerifyRequest):
 
 
 @app.post("/api/logout")
-def api_logout_post(request: Request):
+async def api_logout_post(request: Request):
     sess = auth.get_session_record(request, allow_unverified_mfa=True)
     if sess:
         auth.verify_csrf(request, sess)
         database.db_revoke_session(sess["session_id_hash"], reason="user_logout")
+        await _close_revoked_sockets(session_id_hash=sess["session_id_hash"])
         database.db_log_audit(
             event_type="logout",
             actor_username=sess["username"],
@@ -1152,7 +1179,7 @@ def api_auth_reauth(request: Request, body: ReauthRequest):
 
 
 @app.post("/api/auth/change-password")
-def api_auth_change_password(request: Request, body: ChangePasswordRequest):
+async def api_auth_change_password(request: Request, body: ChangePasswordRequest):
     sess = auth.require_auth(request, csrf=True, require_reauth=True)
     user = sess["user"]
     if not security.verify_password(body.current_password, user["password_hash"]):
@@ -1166,6 +1193,7 @@ def api_auth_change_password(request: Request, body: ChangePasswordRequest):
     new_hash = security.hash_password(body.new_password)
     database.db_update_user_password(user["id"], new_hash)
     revoked = database.db_revoke_user_sessions(user["id"], reason="password_changed")
+    await _close_revoked_sockets(user_id=user["id"])
     new_sess = auth.issue_new_session(request, user, mfa_verified=True)
     database.db_log_audit(
         event_type="password_changed",
@@ -1286,7 +1314,7 @@ def api_password_reset_request(request: Request, body: PasswordResetRequestModel
 
 
 @app.post("/api/auth/password-reset/confirm")
-def api_password_reset_confirm(request: Request, body: PasswordResetConfirmModel):
+async def api_password_reset_confirm(request: Request, body: PasswordResetConfirmModel):
     ip = security.get_client_ip(request)
     auth.enforce_rate_limit("pwd_reset_confirm", ip, ip, "/api/auth/password-reset/confirm", limit=10, window_sec=300)
     user_id = database.db_consume_security_token(body.token, "reset_password")
@@ -1304,6 +1332,7 @@ def api_password_reset_confirm(request: Request, body: PasswordResetConfirmModel
 
     database.db_update_user_password(user_id, security.hash_password(body.new_password))
     revoked = database.db_revoke_user_sessions(user_id, reason="password_reset")
+    await _close_revoked_sockets(user_id=user_id)
     database.db_log_audit(
         event_type="password_reset_completed",
         actor_username=target_u.get("username", ""),
@@ -1490,13 +1519,14 @@ async def api_save_user(request: Request, body: UserCreateModel, sess: dict = _r
 
 
 @app.patch("/api/users/{email}/role")
-def api_update_user_role(email: str, request: Request, body: UserRoleUpdateModel, sess: dict = _require_dep("users:role", csrf=True, reauth=True)):
+async def api_update_user_role(email: str, request: Request, body: UserRoleUpdateModel, sess: dict = _require_dep("users:role", csrf=True, reauth=True)):
     canonical = security.normalize_role(body.role)
     if not database.db_update_user_role(email, canonical):
         raise HTTPException(status_code=404, detail="User not found.")
     target = database.db_get_auth_user(email)
     if target:
         database.db_revoke_user_sessions(target["id"], reason="role_changed")
+        await _close_revoked_sockets(user_id=target["id"])
     database.db_log_audit(
         event_type="user_role_updated",
         severity="warning",
@@ -1511,7 +1541,7 @@ def api_update_user_role(email: str, request: Request, body: UserRoleUpdateModel
 
 
 @app.post("/api/users/{email}/lock")
-def api_lock_user(email: str, request: Request, body: UserLockModel, sess: dict = _require_dep("users:lock", csrf=True)):
+async def api_lock_user(email: str, request: Request, body: UserLockModel, sess: dict = _require_dep("users:lock", csrf=True)):
     if email.lower() == sess["email"].lower():
         raise HTTPException(status_code=400, detail="Cannot lock your own active account.")
     if not database.db_set_user_lock(email, body.locked, seconds=body.seconds):
@@ -1519,6 +1549,7 @@ def api_lock_user(email: str, request: Request, body: UserLockModel, sess: dict 
     target = database.db_get_auth_user(email)
     if body.locked and target:
         database.db_revoke_user_sessions(target["id"], reason="account_locked")
+        await _close_revoked_sockets(user_id=target["id"])
     database.db_log_audit(
         event_type="user_locked" if body.locked else "user_unlocked",
         severity="warning",
@@ -1542,6 +1573,7 @@ async def api_delete_user(email: str, request: Request):
         return JSONResponse({"ok": False, "error": "User not found"}, status_code=404)
     if target:
         database.db_revoke_user_sessions(target["id"], reason="user_deleted")
+        await _close_revoked_sockets(user_id=target["id"])
     database.db_log_audit(
         event_type="user_deleted",
         severity="warning",
@@ -2242,6 +2274,84 @@ def hardware_ingest_heartbeat(request: Request, body: HardwareHeartbeatModel):
 # Phase 5: Security Administration, Audit Monitoring & DPDP Privacy Workflows
 # ---------------------------------------------------------------------------
 
+def _evaluate_scanner_posture() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Inspect real scanner JSON outputs without fabrication or optimistic defaults."""
+    pip_file = BASE_DIR / "reports" / "pip-audit.json"
+    bandit_candidates = [BASE_DIR / "reports" / "bandit.json", BASE_DIR / "reports" / "bandit-app-hw.json", BASE_DIR / "reports" / "bandit-app.json"]
+    semgrep_candidates = [BASE_DIR / "reports" / "semgrep-prod.json", BASE_DIR / "reports" / "semgrep.json"]
+    bandit_file = next((p for p in bandit_candidates if p.is_file()), None)
+    semgrep_file = next((p for p in semgrep_candidates if p.is_file()), None)
+
+    dep_status: dict[str, Any] = {
+        "available": False,
+        "state": "Pending verification",
+        "status_text": "Pending verification: run `pip-audit` and inspect reports/pip-audit.json.",
+        "vuln_count": None,
+        "last_checked": None,
+    }
+    if pip_file.is_file():
+        try:
+            pdata = json.loads(pip_file.read_text(encoding="utf-8"))
+            vuln_count = sum(len(dep.get("vulns") or []) for dep in pdata.get("dependencies", []))
+            dep_status = {
+                "available": True,
+                "state": "Verified" if vuln_count == 0 else "Failed",
+                "status_text": (
+                    f"Verified clean ({len(pdata.get('dependencies', []))} dependencies, 0 known CVEs)"
+                    if vuln_count == 0
+                    else f"Failed: {vuln_count} vulnerable dependencies detected in pip-audit.json"
+                ),
+                "vuln_count": vuln_count,
+                "last_checked": pip_file.stat().st_mtime,
+            }
+        except Exception:
+            dep_status["state"] = "Failed"
+            dep_status["status_text"] = "Failed: unable to parse reports/pip-audit.json."
+
+    sast_status: dict[str, Any] = {
+        "available": False,
+        "state": "Pending verification",
+        "status_text": "Pending verification: run Bandit & Semgrep scans.",
+        "last_checked": None,
+    }
+    if bandit_file or semgrep_file:
+        b_high = 0
+        b_bad_med = 0
+        sg_count = 0
+        if bandit_file:
+            try:
+                bdata = json.loads(bandit_file.read_text(encoding="utf-8"))
+                for r in bdata.get("results", []):
+                    sev = (r.get("issue_severity") or "").upper()
+                    fname = (r.get("filename") or "").replace("\\", "/")
+                    if sev == "HIGH":
+                        b_high += 1
+                    elif sev == "MEDIUM" and not (r.get("test_id") == "B608" and fname.endswith("app/database.py")):
+                        b_bad_med += 1
+            except Exception:
+                b_high += 1
+        if semgrep_file:
+            try:
+                sdata = json.loads(semgrep_file.read_text(encoding="utf-8"))
+                sg_count = sum(1 for r in sdata.get("results", []) if not str(r.get("path") or "").replace("\\", "/").endswith("app/lab.py"))
+            except Exception:
+                sg_count += 1
+        sast_ok = (b_high == 0 and b_bad_med == 0 and sg_count == 0)
+        sast_status = {
+            "available": True,
+            "state": "Verified" if sast_ok else "Failed",
+            "status_text": (
+                f"Verified: 0 High/non-allowlisted Bandit, 0 Semgrep prod findings"
+                if sast_ok
+                else f"Failed: Bandit High={b_high}, non-allowlisted Med={b_bad_med}, Semgrep={sg_count}"
+            ),
+            "last_checked": max(
+                [p.stat().st_mtime for p in (bandit_file, semgrep_file) if p is not None]
+            ),
+        }
+    return dep_status, sast_status
+
+
 @app.get("/api/security/overview")
 def api_security_overview(request: Request):
     auth.require_auth(request, permission="security:read")
@@ -2254,29 +2364,35 @@ def api_security_overview(request: Request):
     canaries = database.db_list_canary_tokens(limit=50)
     incidents = database.db_list_incidents(limit=30)
     devices = database.db_list_hardware_devices(limit=50)
+    db_health = database.db_health_check()
+    dep_status, sast_status = _evaluate_scanner_posture()
 
-    # Check verified CI/local scanner reports accurately without claiming unverified green status
-    audit_report_file = BASE_DIR / "reports" / "pip-audit.json"
-    bandit_report_file = BASE_DIR / "reports" / "bandit.json"
-    dep_status: dict[str, Any] = {
-        "available": False,
-        "state": "PENDING_VERIFICATION",
-        "status_text": "Pending verification: run `pip-audit` and `bandit` and inspect reports/artifacts.",
-        "last_checked": None,
+    now = time.time()
+    cutoff_24h = now - 86400
+    recent_audits = [a for a in audits if float(a.get("created_at") or 0) >= cutoff_24h]
+    monitoring = {
+        "auth_failures_24h": sum(1 for a in recent_audits if a.get("event_type") in ("login_failed", "mfa_failed", "reauth_failed")),
+        "lockouts_24h": sum(1 for a in recent_audits if a.get("event_type") == "account_locked"),
+        "hardware_rejections_24h": sum(1 for a in recent_audits if a.get("event_type") == "hardware_auth_rejected"),
+        "rate_limit_blocks_24h": sum(1 for r in rl_events if float(r.get("created_at") or 0) >= cutoff_24h),
+        "active_sessions": len(sessions),
+        "active_ws_streams": len(state.ADMIN_SOCKETS),
     }
-    if audit_report_file.is_file():
-        dep_status = {
-            "available": True,
-            "state": "VERIFIED",
-            "status_text": "Verified dependency scan report present (reports/pip-audit.json)"
-            + (" + reports/bandit.json" if bandit_report_file.is_file() else "."),
-            "last_checked": audit_report_file.stat().st_mtime,
-        }
+
+    statuses = {
+        "database": "Verified" if (db_health.get("ok") and db_health.get("engine") == "mysql") else ("Pending verification" if db_health.get("ok") else "Unavailable"),
+        "secrets": "Verified" if (cfg.get("secret_configured") and cfg.get("hash_salt_configured")) else "Not configured",
+        "audit_chain": "Verified" if audit_chain.get("ok") else "Failed",
+        "dependency_scan": dep_status["state"],
+        "sast_scan": sast_status["state"],
+        "honeypot_isolation": "Disabled" if not security.is_lab_enabled() else "Pending verification",
+        "hardware_devices": "Verified" if any(d.get("status") == "ACTIVE" for d in devices) else "Not configured",
+    }
 
     return JSONResponse({
         "ok": True,
         "config": cfg,
-        "db_health": database.db_health_check(),
+        "db_health": db_health,
         "settings": settings,
         "sessions": sessions,
         "audit_logs": audits,
@@ -2285,7 +2401,10 @@ def api_security_overview(request: Request):
         "canary_tokens": canaries,
         "hardware_devices": devices,
         "incidents": incidents,
+        "monitoring": monitoring,
+        "statuses": statuses,
         "dependency_scan": dep_status,
+        "sast_scan": sast_status,
         "lab_isolation": {
             "lab_enabled": security.is_lab_enabled(),
             "separate_lab_db": True,
@@ -2300,12 +2419,13 @@ def api_security_overview(request: Request):
 
 
 @app.post("/api/security/sessions/{session_id_hash}/revoke")
-def api_revoke_session(session_id_hash: str, request: Request):
+async def api_revoke_session(session_id_hash: str, request: Request):
     sess = auth.require_auth(request, permission="security:sessions", csrf=True, require_reauth=True)
     if session_id_hash == sess["session_id_hash"]:
         raise HTTPException(status_code=400, detail="Use /api/logout to terminate your own session.")
     if not database.db_revoke_session(session_id_hash, reason=f"revoked_by:{sess['username']}"):
         raise HTTPException(status_code=404, detail="Session not found or already revoked.")
+    await _close_revoked_sockets(session_id_hash=session_id_hash)
     database.db_log_audit(
         event_type="session_revoked",
         severity="warning",
@@ -2420,7 +2540,9 @@ async def ws_alerts(websocket: WebSocket):
     if not sess:
         await websocket.close(code=4401)
         return
-    if len(state.ADMIN_SOCKETS) >= MAX_WS_CLIENTS:
+    user_id = sess.get("user", {}).get("id")
+    user_sockets = sum(1 for uid in state.ADMIN_SOCKET_USERS.values() if uid == user_id)
+    if len(state.ADMIN_SOCKETS) >= MAX_WS_CLIENTS or (user_id is not None and user_sockets >= 5):
         await websocket.close(code=4429)
         return
 
@@ -2433,7 +2555,10 @@ async def ws_alerts(websocket: WebSocket):
     await websocket.accept()
     state.ADMIN_SOCKETS.append(websocket)
     state.ADMIN_SOCKET_SESSIONS[websocket] = raw_sid
+    state.ADMIN_SOCKET_USERS[websocket] = user_id
     idle_ticks = 0
+    msg_timestamps: list[float] = []
+    bad_frames = 0
     try:
         while True:
             try:
@@ -2442,6 +2567,21 @@ async def ws_alerts(websocket: WebSocket):
                 if len(msg) > 2048:
                     await websocket.close(code=1009)
                     break
+                now_ws = time.time()
+                msg_timestamps = [t for t in msg_timestamps if now_ws - t <= 10.0]
+                if len(msg_timestamps) >= 30:
+                    await websocket.close(code=4429)
+                    break
+                msg_timestamps.append(now_ws)
+                try:
+                    parsed = json.loads(msg)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("WS payload must be JSON object")
+                except Exception:
+                    bad_frames += 1
+                    if bad_frames >= 5:
+                        await websocket.close(code=1003)
+                        break
             except asyncio.TimeoutError:
                 idle_ticks += 1
                 if idle_ticks >= 24:  # 120s idle timeout without client ping/activity
@@ -2457,6 +2597,7 @@ async def ws_alerts(websocket: WebSocket):
         if websocket in state.ADMIN_SOCKETS:
             state.ADMIN_SOCKETS.remove(websocket)
         state.ADMIN_SOCKET_SESSIONS.pop(websocket, None)
+        state.ADMIN_SOCKET_USERS.pop(websocket, None)
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ SQLite is strictly limited to explicit development and test modes.
 """
 
 import hashlib
+import hmac
 import json
 import os
 import queue
@@ -861,6 +862,17 @@ def init_db() -> None:
 
 
 _SCHEMA_ADDITIONS = {
+    "orders": [
+        ("phone", "VARCHAR(32)", "TEXT"),
+        ("email", "VARCHAR(128)", "TEXT"),
+        ("aadhaar", "VARCHAR(32)", "TEXT"),
+        ("pan", "VARCHAR(32)", "TEXT"),
+        ("address", "TEXT", "TEXT"),
+        ("card_last4", "VARCHAR(16)", "TEXT"),
+        ("item", "VARCHAR(128)", "TEXT"),
+        ("order_value", "DECIMAL(10, 2) DEFAULT 0", "REAL DEFAULT 0"),
+        ("status", "VARCHAR(32) DEFAULT 'Pending'", "TEXT DEFAULT 'Pending'"),
+    ],
     "users": [
         ("username", "VARCHAR(64) UNIQUE", "TEXT"),
         ("role", "VARCHAR(64) DEFAULT 'Viewer'", "TEXT DEFAULT 'Viewer'"),
@@ -1833,7 +1845,15 @@ def _compute_audit_entry_hash(
         details_json,
         f"{created_at:.6f}",
     ])
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hmac.new(security.get_audit_hmac_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _sign_audit_retention_anchor(anchor_hash: str) -> str:
+    return hmac.new(
+        security.get_audit_hmac_key(),
+        f"retention-anchor:{anchor_hash}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def db_log_audit(
@@ -1861,38 +1881,72 @@ def db_log_audit(
         det_json = json.dumps(safe_details, sort_keys=True)
         with _AUDIT_LOCK:
             with _db_cursor(commit=True, immediate=True) as (eng, cur):
-                cur.execute("SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
-                last = cur.fetchone()
-                prev_hash = (last["entry_hash"] or "GENESIS") if last else "GENESIS"
-                entry_hash = _compute_audit_entry_hash(
-                    prev_hash, corr, actor_u, actor_r, ev, sev, tgt, outc, ip_s, det_json, now
-                )
-                ph = "%s" if eng == "mysql" else "?"
-                phs = ", ".join([ph] * 12)
-                cur.execute(
-                    f"INSERT INTO audit_logs (correlation_id, actor_username, actor_role, event_type, "
-                    f"severity, target, outcome, ip_address, details_json, prev_hash, entry_hash, created_at) "
-                    f"VALUES ({phs})",
-                    (corr, actor_u, actor_r, ev, sev, tgt, outc, ip_s, det_json, prev_hash, entry_hash, now),
-                )
+                mysql_locked = False
+                if eng == "mysql":
+                    cur.execute("SELECT GET_LOCK('trapwire_audit_chain', 5) AS got")
+                    lrow = cur.fetchone()
+                    mysql_locked = bool(lrow and int(lrow.get("got") or 0) == 1)
+                try:
+                    cur.execute("SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
+                    last = cur.fetchone()
+                    if last and last["entry_hash"]:
+                        prev_hash = last["entry_hash"]
+                    else:
+                        cur.execute(
+                            "SELECT setting_value FROM system_settings WHERE setting_key = "
+                            + ("%s" if eng == "mysql" else "?"),
+                            ("audit_chain_anchor_hash",),
+                        )
+                        arow = cur.fetchone()
+                        prev_hash = (arow["setting_value"] or "GENESIS") if arow else "GENESIS"
+                    entry_hash = _compute_audit_entry_hash(
+                        prev_hash, corr, actor_u, actor_r, ev, sev, tgt, outc, ip_s, det_json, now
+                    )
+                    ph = "%s" if eng == "mysql" else "?"
+                    phs = ", ".join([ph] * 12)
+                    cur.execute(
+                        f"INSERT INTO audit_logs (correlation_id, actor_username, actor_role, event_type, "
+                        f"severity, target, outcome, ip_address, details_json, prev_hash, entry_hash, created_at) "
+                        f"VALUES ({phs})",
+                        (corr, actor_u, actor_r, ev, sev, tgt, outc, ip_s, det_json, prev_hash, entry_hash, now),
+                    )
+                finally:
+                    if mysql_locked:
+                        try:
+                            cur.execute("SELECT RELEASE_LOCK('trapwire_audit_chain')")
+                        except Exception:
+                            pass
     except Exception:
         print("[AUDIT DB ERROR] Failed to persist security audit record.")
 
 
 def db_verify_audit_chain(limit: int = 1000) -> Dict[str, Any]:
-    """Verify hash-chain integrity over stored audit_logs rows."""
+    """Verify keyed HMAC hash-chain integrity over stored audit_logs rows (including retention anchor)."""
     checked = 0
     broken_ids: List[int] = []
     try:
         with _db_cursor(commit=False) as (eng, cur):
             ph = "%s" if eng == "mysql" else "?"
             cur.execute(
+                "SELECT setting_key, setting_value FROM system_settings "
+                "WHERE setting_key IN ('audit_chain_anchor_hash', 'audit_chain_anchor_sig')"
+            )
+            anchor_map = {r["setting_key"]: r["setting_value"] for r in cur.fetchall()}
+            expected_prev = "GENESIS"
+            anchor_hash = anchor_map.get("audit_chain_anchor_hash", "")
+            anchor_sig = anchor_map.get("audit_chain_anchor_sig", "")
+            if anchor_hash and anchor_sig and hmac.compare_digest(
+                _sign_audit_retention_anchor(anchor_hash), anchor_sig
+            ):
+                expected_prev = anchor_hash
+
+            cur.execute(
                 f"SELECT id, correlation_id, actor_username, actor_role, event_type, severity, "
                 f"target, outcome, ip_address, details_json, prev_hash, entry_hash, created_at "
                 f"FROM audit_logs ORDER BY id ASC LIMIT {ph}",
                 (limit,),
             )
-            expected_prev = "GENESIS"
+            first_row = True
             for r in cur.fetchall():
                 checked += 1
                 prev_h = r["prev_hash"] or ""
@@ -1900,8 +1954,12 @@ def db_verify_audit_chain(limit: int = 1000) -> Dict[str, Any]:
                 if not prev_h or not entry_h:
                     broken_ids.append(int(r["id"]))
                     expected_prev = entry_h or expected_prev
+                    first_row = False
                     continue
-                if prev_h != expected_prev:
+                if first_row and expected_prev != "GENESIS" and prev_h == "GENESIS":
+                    expected_prev = "GENESIS"
+                first_row = False
+                if not hmac.compare_digest(prev_h, expected_prev):
                     broken_ids.append(int(r["id"]))
                 recomputed = _compute_audit_entry_hash(
                     prev_h,
@@ -1916,12 +1974,12 @@ def db_verify_audit_chain(limit: int = 1000) -> Dict[str, Any]:
                     r["details_json"] or "{}",
                     float(r["created_at"]),
                 )
-                if recomputed != entry_h:
+                if not hmac.compare_digest(recomputed, entry_h):
                     broken_ids.append(int(r["id"]))
                 expected_prev = entry_h
-        return {"ok": len(broken_ids) == 0, "checked": checked, "broken_ids": sorted(set(broken_ids))}
+        return {"ok": len(broken_ids) == 0, "checked": checked, "broken_ids": sorted(set(broken_ids)), "mode": "HMAC-SHA256"}
     except Exception:
-        return {"ok": False, "checked": checked, "broken_ids": broken_ids}
+        return {"ok": False, "checked": checked, "broken_ids": broken_ids, "mode": "HMAC-SHA256"}
 
 
 def db_get_audit_logs(limit: int = 100, event_type: str = "") -> List[Dict[str, Any]]:
@@ -2057,29 +2115,42 @@ def db_revoke_canary_token(token: str) -> bool:
 
 # -------------------------------------------------------------- rate limits --
 def db_check_and_record_rate_limit(bucket: str, client_key: str, limit: int, window_sec: int) -> tuple[bool, int]:
-    """Shared DB sliding-window rate limiter across workers/instances."""
+    """Shared DB sliding-window rate limiter atomic across threads and worker processes."""
     now = time.time()
     cutoff = now - window_sec
+    lock_name = "tw_rl_" + hashlib.sha256(f"{bucket}:{client_key}".encode("utf-8")).hexdigest()[:24]
     with _db_cursor(commit=True, immediate=True) as (eng, cur):
         ph = "%s" if eng == "mysql" else "?"
-        cur.execute(
-            f"DELETE FROM rate_limit_hits WHERE bucket = {ph} AND client_key = {ph} AND created_at <= {ph}",
-            (bucket[:60], client_key[:120], cutoff),
-        )
-        cur.execute(
-            f"SELECT created_at FROM rate_limit_hits WHERE bucket = {ph} AND client_key = {ph} AND created_at > {ph} ORDER BY created_at ASC",
-            (bucket[:60], client_key[:120], cutoff),
-        )
-        rows = cur.fetchall()
-        if len(rows) >= limit:
-            oldest = float(rows[0]["created_at"])
-            retry_after = max(1, int(oldest + window_sec - now) + 1)
-            return False, retry_after
-        cur.execute(
-            f"INSERT INTO rate_limit_hits (bucket, client_key, created_at) VALUES ({ph}, {ph}, {ph})",
-            (bucket[:60], client_key[:120], now),
-        )
-        return True, 0
+        mysql_locked = False
+        if eng == "mysql":
+            cur.execute("SELECT GET_LOCK(%s, 5) AS got", (lock_name,))
+            lrow = cur.fetchone()
+            mysql_locked = bool(lrow and int(lrow.get("got") or 0) == 1)
+        try:
+            cur.execute(
+                f"DELETE FROM rate_limit_hits WHERE bucket = {ph} AND client_key = {ph} AND created_at <= {ph}",
+                (bucket[:60], client_key[:120], cutoff),
+            )
+            cur.execute(
+                f"SELECT created_at FROM rate_limit_hits WHERE bucket = {ph} AND client_key = {ph} AND created_at > {ph} ORDER BY created_at ASC",
+                (bucket[:60], client_key[:120], cutoff),
+            )
+            rows = cur.fetchall()
+            if len(rows) >= limit:
+                oldest = float(rows[0]["created_at"])
+                retry_after = max(1, int(oldest + window_sec - now) + 1)
+                return False, retry_after
+            cur.execute(
+                f"INSERT INTO rate_limit_hits (bucket, client_key, created_at) VALUES ({ph}, {ph}, {ph})",
+                (bucket[:60], client_key[:120], now),
+            )
+            return True, 0
+        finally:
+            if mysql_locked:
+                try:
+                    cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                except Exception:
+                    pass
 
 
 def db_clear_rate_limit_hits() -> None:
@@ -2232,13 +2303,13 @@ def db_authenticate_hardware_device(
             return False, "Client IP does not match device binding.", None
 
         cur.execute(f"DELETE FROM hardware_nonces WHERE expires_at <= {ph}", (now,))
-        cur.execute(f"SELECT nonce_hash FROM hardware_nonces WHERE nonce_hash = {ph} LIMIT 1", (nonce_hash,))
-        if cur.fetchone():
+        try:
+            cur.execute(
+                f"INSERT INTO hardware_nonces (nonce_hash, device_id, created_at, expires_at) VALUES ({ph}, {ph}, {ph}, {ph})",
+                (nonce_hash, device_id, now, now + max_skew_sec * 2),
+            )
+        except Exception:
             return False, "Replayed hardware nonce detected.", None
-        cur.execute(
-            f"INSERT INTO hardware_nonces (nonce_hash, device_id, created_at, expires_at) VALUES ({ph}, {ph}, {ph}, {ph})",
-            (nonce_hash, device_id, now, now + max_skew_sec * 2),
-        )
         cur.execute(f"UPDATE hardware_devices SET last_seen_at = {ph} WHERE device_id = {ph}", (now, device_id))
         return True, "ok", {
             "device_id": dev["device_id"],
@@ -2459,7 +2530,7 @@ def db_set_setting(key: str, value: str, updated_by: str) -> None:
 
 
 def db_enforce_retention() -> Dict[str, int]:
-    """Prune expired sessions & transient rate-limit/nonce telemetry (audit logs >=180d kept)."""
+    """Prune expired sessions & transient rate-limit/nonce telemetry while preserving signed audit chain anchor."""
     now = time.time()
     settings = db_get_settings()
     log_days = max(180, int(settings.get("retention_log_days", "180") or 180))
@@ -2467,7 +2538,7 @@ def db_enforce_retention() -> Dict[str, int]:
     session_cutoff = now - (7 * 86400)
     rl_cutoff = now - (30 * 86400)
     pruned = {"expired_sessions": 0, "old_rate_limits": 0, "old_audit_logs": 0, "expired_nonces": 0}
-    with _db_cursor(commit=True) as (eng, cur):
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
         ph = "%s" if eng == "mysql" else "?"
         cur.execute(f"DELETE FROM sessions WHERE expires_at < {ph} OR (revoked_at IS NOT NULL AND revoked_at < {ph})", (session_cutoff, session_cutoff))
         pruned["expired_sessions"] = cur.rowcount or 0
@@ -2476,14 +2547,38 @@ def db_enforce_retention() -> Dict[str, int]:
         cur.execute(f"DELETE FROM rate_limit_hits WHERE created_at < {ph}", (now - 86400,))
         cur.execute(f"DELETE FROM hardware_nonces WHERE expires_at < {ph}", (now,))
         pruned["expired_nonces"] = cur.rowcount or 0
+        cur.execute(
+            f"SELECT entry_hash FROM audit_logs WHERE created_at < {ph} ORDER BY id DESC LIMIT 1",
+            (log_cutoff,),
+        )
+        pruned_head = cur.fetchone()
+        if pruned_head and pruned_head["entry_hash"]:
+            anchor_h = pruned_head["entry_hash"]
+            anchor_sig = _sign_audit_retention_anchor(anchor_h)
+            for skey, sval in (("audit_chain_anchor_hash", anchor_h), ("audit_chain_anchor_sig", anchor_sig)):
+                if eng == "mysql":
+                    cur.execute(
+                        "INSERT INTO system_settings (setting_key, setting_value, updated_by, updated_at) "
+                        "VALUES (%s, %s, 'system:retention', %s) ON DUPLICATE KEY UPDATE setting_value=%s, updated_by='system:retention', updated_at=%s",
+                        (skey, sval, now, sval, now),
+                    )
+                else:
+                    cur.execute(
+                        "INSERT INTO system_settings (setting_key, setting_value, updated_by, updated_at) "
+                        "VALUES (?, ?, 'system:retention', ?) ON CONFLICT(setting_key) DO UPDATE SET "
+                        "setting_value=excluded.setting_value, updated_by=excluded.updated_by, updated_at=excluded.updated_at",
+                        (skey, sval, now),
+                    )
         cur.execute(f"DELETE FROM audit_logs WHERE created_at < {ph}", (log_cutoff,))
         pruned["old_audit_logs"] = cur.rowcount or 0
     return pruned
 
 
 def db_export_logical_backup() -> Dict[str, Any]:
-    """Create integrity-checksummed logical JSON snapshot for backup/restore verification."""
+    """Create integrity-checksummed logical JSON snapshot (with users+MFA+audit chain; zero ephemeral sessions)."""
     tables = (
+        "users",
+        "hardware_devices",
         "orders",
         "projects",
         "incidents",
@@ -2491,7 +2586,6 @@ def db_export_logical_backup() -> Dict[str, Any]:
         "privacy_requests",
         "system_settings",
         "canary_tokens",
-        "hardware_devices",
         "audit_logs",
     )
     dump: Dict[str, Any] = {"created_at": time.time(), "engine": DB_ENGINE, "tables": {}}
@@ -2506,20 +2600,56 @@ def db_export_logical_backup() -> Dict[str, Any]:
 
 
 def db_restore_logical_backup(snapshot: Dict[str, Any]) -> Dict[str, int]:
-    """Verify snapshot checksum and transactionally restore logical tables into an isolated DB."""
+    """Verify snapshot checksum and transactionally restore tables in FK-safe order without restoring old sessions."""
     if not isinstance(snapshot, dict) or "tables" not in snapshot or "sha256" not in snapshot:
         raise ValueError("Invalid backup snapshot structure.")
     canonical = json.dumps(snapshot["tables"], sort_keys=True, default=str).encode("utf-8")
     actual_hash = hashlib.sha256(canonical).hexdigest()
-    if actual_hash != snapshot["sha256"]:
+    if not hmac.compare_digest(actual_hash, snapshot["sha256"]):
         raise ValueError("Backup integrity checksum mismatch — possible tampering or corruption.")
 
+    delete_order = (
+        "sessions",
+        "security_tokens",
+        "hardware_nonces",
+        "rate_limit_hits",
+        "rate_limit_events",
+        "hardware_devices",
+        "users",
+        "orders",
+        "projects",
+        "incidents",
+        "submitted_reports",
+        "privacy_requests",
+        "system_settings",
+        "canary_tokens",
+        "audit_logs",
+    )
+    insert_order = (
+        "users",
+        "hardware_devices",
+        "orders",
+        "projects",
+        "incidents",
+        "submitted_reports",
+        "privacy_requests",
+        "system_settings",
+        "canary_tokens",
+        "audit_logs",
+    )
     restored: Dict[str, int] = {}
     with _db_cursor(commit=True, immediate=True) as (eng, cur):
         ph = "%s" if eng == "mysql" else "?"
-        for tbl_name, rows in snapshot["tables"].items():
+        # Clear child/ephemeral tables before parent deletes (preserves FK safety without reviving old sessions)
+        for tbl_name in delete_order:
+            if tbl_name in ("sessions", "security_tokens", "hardware_nonces", "rate_limit_hits", "rate_limit_events") or tbl_name in snapshot["tables"]:
+                safe_t = security.validate_sql_identifier(tbl_name)
+                cur.execute(f"DELETE FROM {safe_t}")
+        for tbl_name in list(insert_order) + [k for k in snapshot["tables"] if k not in insert_order]:
+            if tbl_name not in snapshot["tables"]:
+                continue
+            rows = snapshot["tables"][tbl_name]
             safe_t = security.validate_sql_identifier(tbl_name)
-            cur.execute(f"DELETE FROM {safe_t}")
             count = 0
             for row in rows:
                 if not row:

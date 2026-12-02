@@ -5,6 +5,7 @@ Targets the Company Defender Server at http://127.0.0.1:8080.
 """
 
 import os
+import secrets
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,11 +24,30 @@ app = FastAPI(
 
 @app.middleware("http")
 async def attacker_security_headers(request: Request, call_next):
+    nonce = secrets.token_urlsafe(16)
+    request.state.csp_nonce = nonce
+
+    host_hdr = request.headers.get("host", "")
+    if host_hdr and not security.is_valid_host_header(host_hdr):
+        return JSONResponse({"ok": False, "error": "Invalid Host header."}, status_code=400)
+
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     response.headers.setdefault("Cache-Control", "no-store")
+    csp = (
+        f"default-src 'self'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
+        f"style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data:; "
+        f"frame-ancestors 'none'; "
+        f"object-src 'none'; "
+        f"base-uri 'self'"
+    )
+    response.headers.setdefault("Content-Security-Policy", csp)
     return response
 
 _allowed_origins = security.get_allowed_cors_origins()
@@ -90,6 +110,7 @@ def attacker_login_page(request: Request):
     _ensure_lab_active()
     return templates.TemplateResponse(request, "attacker_login.html", {
         "request": request,
+        "csp_nonce": getattr(request.state, "csp_nonce", ""),
         "target_api_base": _resolve_target_api_base(request),
         "console_url": "/console",
         "target_username": "demo_operator"
@@ -103,6 +124,7 @@ def attacker_console(request: Request):
     _ensure_lab_active()
     return templates.TemplateResponse(request, "attacker_portal.html", {
         "request": request,
+        "csp_nonce": getattr(request.state, "csp_nonce", ""),
         "target_username": "demo_operator",
         "wordlist": ATTACK_WORDLIST,
         "vpn_nodes": VPN_NODES,

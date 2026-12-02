@@ -26,6 +26,8 @@ services:
         sync: false
       - key: TRAPWIRE_MFA_KEY_PREVIOUS
         sync: false
+      - key: TRAPWIRE_AUDIT_HMAC_KEY
+        sync: false
       - key: TRAPWIRE_CORS_ORIGINS
         sync: false
       - key: TRAPWIRE_ALLOWED_HOSTS

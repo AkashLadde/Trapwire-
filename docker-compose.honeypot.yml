@@ -24,6 +24,7 @@ services:
       TRAPWIRE_HW: "off"
       DEFENDER_PORT: "8080"
       TRAPWIRE_CORS_ORIGINS: ${TRAPWIRE_CORS_ORIGINS:-http://127.0.0.1:8080,http://127.0.0.1:9000}
+      TRAPWIRE_ALLOWED_HOSTS: ${TRAPWIRE_ALLOWED_HOSTS:-127.0.0.1:9000,localhost:9000}
       # Optional authenticated telemetry forwarding to Defender:
       TRAPWIRE_HW_INGEST_TOKEN: ${TRAPWIRE_HW_INGEST_TOKEN:-}
     ports:

@@ -28,10 +28,12 @@ from typing import Any, Iterable, Optional
 from urllib.parse import urljoin, urlparse
 
 import bcrypt
+import certifi
 import pyotp
 import qrcode
 import qrcode.image.svg
 import requests
+import urllib3
 from cryptography.fernet import Fernet, InvalidToken
 
 
@@ -174,6 +176,7 @@ def validate_runtime_security(strict: Optional[bool] = None) -> dict[str, Any]:
         "secret_configured": bool(secret and len(secret) >= 32 and not _looks_weak_secret(secret)),
         "hash_salt_configured": bool(hash_salt and len(hash_salt) >= 24 and not _looks_weak_secret(hash_salt)),
         "mfa_key_dedicated": bool(os.getenv("TRAPWIRE_MFA_KEY", "").strip()),
+        "audit_hmac_key_dedicated": bool(os.getenv("TRAPWIRE_AUDIT_HMAC_KEY", "").strip()),
         "mysql_configured": bool(mysql_host and mysql_user and mysql_pass and mysql_db),
         "mysql_tls_configured": bool(mysql_ssl),
         "cookie_secure": is_production() or os.getenv("TRAPWIRE_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
@@ -334,6 +337,15 @@ def _get_fernet() -> Fernet:
         return _derive_fernet(explicit)
     base_secret = get_session_signing_secret()
     return _derive_fernet(f"trapwire-mfa-at-rest:{base_secret}")
+
+
+def get_audit_hmac_key() -> bytes:
+    """Return secret HMAC key (outside database) for tamper-evident audit chain signatures."""
+    explicit = os.getenv("TRAPWIRE_AUDIT_HMAC_KEY", "").strip()
+    if explicit:
+        return hashlib.sha256(f"trapwire-audit-explicit:{explicit}".encode("utf-8")).digest()
+    base_secret = get_session_signing_secret()
+    return hashlib.sha256(f"trapwire-audit-hmac-v1:{base_secret}".encode("utf-8")).digest()
 
 
 def _get_fernet_candidates() -> list[Fernet]:
@@ -626,41 +638,53 @@ def _is_obfuscated_ip_literal(host: str) -> bool:
     return False
 
 
-def validate_outbound_url(url: str, allowed_hosts: Optional[Iterable[str]] = None) -> tuple[bool, str]:
+def resolve_and_validate_outbound_url(
+    url: str,
+    allowed_hosts: Optional[Iterable[str]] = None,
+) -> tuple[bool, str, str, Any]:
+    """Resolve hostname once, reject non-public/obfuscated targets, and return a pinned connect IP."""
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("https", "http"):
-        return False, "Unsupported URL scheme."
+        return False, "Unsupported URL scheme.", "", parsed
     if parsed.username or parsed.password:
-        return False, "Embedded credentials are forbidden in URLs."
+        return False, "Embedded credentials are forbidden in URLs.", "", parsed
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
-        return False, "Missing hostname."
+        return False, "Missing hostname.", "", parsed
     if host in ("localhost", "ip6-localhost", "metadata.google.internal") or host.endswith(".internal") or host.endswith(".local"):
-        return False, "Internal/metadata hostname forbidden."
+        return False, "Internal/metadata hostname forbidden.", "", parsed
     if _is_obfuscated_ip_literal(host):
-        return False, "Alternative integer/octal/hex IP representation forbidden."
+        return False, "Alternative integer/octal/hex IP representation forbidden.", "", parsed
 
     if allowed_hosts is not None:
         allowed_set = {h.lower() for h in allowed_hosts}
         if host not in allowed_set:
-            return False, "Host not in explicit allowlist."
+            return False, "Host not in explicit allowlist.", "", parsed
 
     try:
         ip_obj = ipaddress.ip_address(host)
         if not is_public_routable_ip(str(ip_obj)):
-            return False, "Non-public IP address forbidden."
+            return False, "Non-public IP address forbidden.", "", parsed
+        return True, "ok", str(ip_obj), parsed
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         except socket.gaierror:
-            return False, "DNS resolution failed."
+            return False, "DNS resolution failed.", "", parsed
         if not infos:
-            return False, "No resolved IP addresses."
+            return False, "No resolved IP addresses.", "", parsed
+        validated_ips: list[str] = []
         for info in infos:
             ip_val = info[4][0]
             if not is_public_routable_ip(ip_val):
-                return False, "Hostname resolved to non-public IP."
-    return True, "ok"
+                return False, "Hostname resolved to non-public IP.", "", parsed
+            validated_ips.append(ip_val)
+        return True, "ok", validated_ips[0], parsed
+
+
+def validate_outbound_url(url: str, allowed_hosts: Optional[Iterable[str]] = None) -> tuple[bool, str]:
+    ok, reason, _ip, _parsed = resolve_and_validate_outbound_url(url, allowed_hosts=allowed_hosts)
+    return ok, reason
 
 
 def safe_http_get(
@@ -670,46 +694,74 @@ def safe_http_get(
     max_bytes: int = 131072,
     max_redirects: int = 2,
 ) -> requests.Response:
-    """Execute outbound HTTP GET with SSRF checks on every hop, peer-IP check, timeouts & size cap."""
+    """Execute outbound HTTP GET pinning validated resolved IP directly before connect (zero TOCTOU DNS rebinding)."""
     current = (url or "").strip()
-    sess = requests.Session()
-    sess.trust_env = False
+    u_timeout = urllib3.Timeout(connect=timeout[0], read=timeout[1])
     for hop in range(max_redirects + 1):
-        ok, reason = validate_outbound_url(current, allowed_hosts=allowed_hosts)
-        if not ok:
+        ok, reason, pinned_ip, parsed = resolve_and_validate_outbound_url(current, allowed_hosts=allowed_hosts)
+        if not ok or not pinned_ip:
             raise ValueError(f"Blocked outbound URL ({reason})")
-        resp = sess.get(current, timeout=timeout, allow_redirects=False, stream=True, verify=True)
+        if (parsed.scheme or "").lower() != "https":
+            raise ValueError("Blocked outbound URL (HTTPS is required)")
+
+        hostname = (parsed.hostname or "").strip().lower()
+        port = parsed.port or 443
+        path_qs = parsed.path or "/"
+        if parsed.query:
+            path_qs += "?" + parsed.query
+
+        pool = None
+        resp_raw = None
         try:
-            sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
-            if sock is not None:
-                peer_ip = sock.getpeername()[0]
-                if not is_public_routable_ip(peer_ip):
-                    raise ValueError(f"DNS rebinding / non-public peer IP blocked: {peer_ip}")
-        except ValueError:
-            resp.close()
-            raise
-        except Exception:
-            pass
-        if resp.is_redirect or resp.is_permanent_redirect:
-            loc = resp.headers.get("location")
-            resp.close()
-            if not loc or hop >= max_redirects:
-                raise ValueError("Redirect disallowed or limit exceeded.")
-            current = urljoin(current, loc)
-            continue
-        chunks: list[bytes] = []
-        total = 0
-        try:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError("Outbound response exceeded maximum allowed size.")
-                    chunks.append(chunk)
+            pool = urllib3.HTTPSConnectionPool(
+                pinned_ip,
+                port=port,
+                timeout=u_timeout,
+                cert_reqs="CERT_REQUIRED",
+                ca_certs=certifi.where(),
+                assert_hostname=hostname,
+                server_hostname=hostname,
+                retries=False,
+            )
+
+            req_headers = {"Host": parsed.netloc, "User-Agent": "TRAPWIRE-SecurityCheck/1.0"}
+            resp_raw = pool.urlopen("GET", path_qs, headers=req_headers, redirect=False, preload_content=False)
+
+            if resp_raw.status in (301, 302, 303, 307, 308):
+                loc = resp_raw.headers.get("location")
+                if not loc or hop >= max_redirects:
+                    raise ValueError("Redirect disallowed or limit exceeded.")
+                current = urljoin(current, loc)
+                continue
+
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp_raw.read(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError("Outbound response exceeded maximum allowed size.")
+                chunks.append(chunk)
+
+            out = requests.Response()
+            out.status_code = int(resp_raw.status)
+            out.url = current
+            out.headers.update(dict(resp_raw.headers.items()))
+            out._content = b"".join(chunks)
+            return out
         finally:
-            resp.close()
-        resp._content = b"".join(chunks)
-        return resp
+            try:
+                if resp_raw is not None:
+                    resp_raw.release_conn()
+            except Exception:
+                pass
+            try:
+                if pool is not None:
+                    pool.close()
+            except Exception:
+                pass
     raise ValueError("Maximum redirects exceeded.")
 
 

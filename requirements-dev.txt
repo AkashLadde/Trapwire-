@@ -5,4 +5,5 @@ websockets==16.1.1
 pip-audit==2.9.0
 bandit==1.8.3
 cyclonedx-bom==7.2.2
-# Note: install semgrep==1.145.0 in an isolated virtualenv (semgrep pins opentelemetry-api~=1.37.0 vs fastapi>=1.44.0).
+playwright==1.65.3
+# Note: install semgrep==1.145.0 with "pydantic<2.13" in an isolated virtualenv (semgrep pins opentelemetry-api~=1.37.0 vs fastapi>=1.44.0).

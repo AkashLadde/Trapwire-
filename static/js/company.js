@@ -1170,15 +1170,18 @@
       cfgEl.textContent = "";
       const dbh = d.db_health || {};
       const ach = d.audit_chain || {};
+      const st = d.statuses || {};
+      const mon = d.monitoring || {};
+      const sast = d.sast_scan || {};
       [
-        `Session Secret: ${cfg.secret_configured ? "VERIFIED" : "NOT CONFIGURED (EPHEMERAL DEV)"}`,
-        `Hash Salt: ${cfg.hash_salt_configured ? "VERIFIED" : "NOT CONFIGURED (EPHEMERAL DEV)"}`,
-        `MySQL DB Connectivity: ${dbh.engine === "mysql" && dbh.ok ? "VERIFIED (MySQL)" : (dbh.ok ? "NON-PROD SQLITE (" + dbh.engine + ")" : "FAILED / UNAVAILABLE")}`,
-        `SQLite Prod Fallback Blocked: ${!cfg.sqlite_fallback_allowed ? "VERIFIED (PRODUCTION)" : "PENDING PRODUCTION MODE"}`,
-        `Audit Log Hash Chain: ${ach.ok ? "VERIFIED (" + (ach.checked || 0) + " entries)" : "UNVERIFIED / BROKEN (" + ((ach.broken_ids || []).length) + " discrepancies)"}`,
-        `Dependency SCA Scan: ${dep.state || "PENDING_VERIFICATION"}`,
-        `Honeypot Lab Mode: ${iso.lab_enabled ? "ENABLED (NON-PROD ISOLATED)" : "DISABLED IN PRODUCTION"}`,
-        `Architecture Note: ${iso.render_isolation_note || ""}`,
+        `Database Engine State: ${st.database || (dbh.ok ? "Pending verification" : "Unavailable")} (${dbh.engine || "unknown"})`,
+        `Secrets Configuration: ${st.secrets || (cfg.secret_configured ? "Verified" : "Not configured")}`,
+        `SQLite Prod Fallback Blocked: ${!cfg.sqlite_fallback_allowed ? "Verified" : "Pending verification (non-prod mode)"}`,
+        `Audit Log Integrity (${ach.mode || "HMAC-SHA256"}): ${st.audit_chain || (ach.ok ? "Verified" : "Failed")} (${ach.checked || 0} entries, broken=${(ach.broken_ids || []).length})`,
+        `Dependency SCA Scan: ${dep.state || "Pending verification"} — ${dep.status_text || ""}`,
+        `Static Analysis (SAST): ${sast.state || "Pending verification"} — ${sast.status_text || ""}`,
+        `Honeypot Lab Isolation: ${st.honeypot_isolation || (iso.lab_enabled ? "Pending verification" : "Disabled")}`,
+        `Live Monitoring (24h): AuthFailures=${mon.auth_failures_24h || 0} | Lockouts=${mon.lockouts_24h || 0} | RateBlocks=${mon.rate_limit_blocks_24h || 0} | HwRejects=${mon.hardware_rejections_24h || 0} | ActiveWS=${mon.active_ws_streams || 0}`,
       ].forEach((line) => {
         const p = document.createElement("div");
         p.textContent = line;
@@ -1212,7 +1215,12 @@
             const rr = await secFetch(`/api/hardware/devices/${encodeURIComponent(dv.device_id)}/rotate`, { method: "POST" });
             const rj = await rr.json().catch(() => ({}));
             if (rr.ok && rj.device) {
-              showToast(`Rotated key (prefix ${rj.device.token_prefix}). Check secure channel / API response once.`);
+              const banner = document.getElementById("deviceSecretBanner");
+              if (banner) {
+                banner.textContent = `One-Time Device Token for ${dv.device_id} (save immediately — shown once): ${rj.device.device_token}`;
+                banner.classList.remove("hidden");
+              }
+              showToast(`Rotated key (prefix ${rj.device.token_prefix}). Copy token from banner now.`);
               loadSecurityAdminOverview();
             } else { showToast(rj.detail || "Re-auth required."); if (rr.status === 403) openModalById("reauthModal"); }
           });
@@ -1397,6 +1405,11 @@
     const d = await res.json().catch(() => ({}));
     if (res.ok && d.ok) {
       e.target.reset();
+      const banner = document.getElementById("deviceSecretBanner");
+      if (banner && d.device?.device_token) {
+        banner.textContent = `One-Time Device Token for ${d.device.device_id} (save immediately — shown once): ${d.device.device_token}`;
+        banner.classList.remove("hidden");
+      }
       showToast(`Device '${d.device.device_id}' registered (prefix ${d.device.token_prefix}).`);
       loadSecurityAdminOverview();
     } else {

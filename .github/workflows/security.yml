@@ -1,39 +1,48 @@
-name: TRAPWIRE Security & MySQL Verification Pipeline
+name: TRAPWIRE Security & Infrastructure Verification Pipeline
 
 on:
   push:
     branches: ["main", "security/*"]
   pull_request:
     branches: ["main", "security/*"]
+  schedule:
+    # Weekly non-destructive automated security hygiene check (zero prod secrets needed)
+    - cron: "0 3 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: trapwire-sec-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   secret-scan:
     name: Secret Detection (Gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+      - name: Run Gitleaks with narrow Phase 3 historical allowlist
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
 
   sast-sca-and-sbom:
-    name: SAST (Bandit + Semgrep), SCA (pip-audit) & SBOM
+    name: SAST (Bandit + Semgrep), SCA (pip-audit) & CycloneDX SBOM
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
-      - name: Install runtime & dev security tooling
+          node-version: "22"
+      - name: Install pinned runtime & audit tooling
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
@@ -42,10 +51,10 @@ jobs:
           node --check static/js/company.js
           node --check static/js/workspace.js
           node --check static/js/attacker_terminal.js
-      - name: Run Bandit SAST (fail on high; verify zero non-B608 medium outside intentional lab)
+      - name: Run Bandit SAST (fail on High or non-database-parameterized Medium)
         run: |
           mkdir -p reports
-          bandit -r app/ hardware/ -x app/lab.py -f json -o reports/bandit.json
+          bandit -r app/ hardware/ -x app/lab.py --exit-zero -f json -o reports/bandit.json
           bandit -r app/ hardware/ -x app/lab.py -lll -ii
           python -c 'import json; res=[r for r in json.load(open("reports/bandit.json"))["results"] if r["issue_severity"] in ("MEDIUM","HIGH") and not (r["test_id"]=="B608" and r["filename"].replace("\\","/").endswith("app/database.py"))]; print("Non-allowlisted med/high:", res); assert not res'
       - name: Run Semgrep SAST in isolated virtualenv
@@ -59,36 +68,80 @@ jobs:
           pip-audit -r requirements.txt --strict
       - name: Generate CycloneDX SBOM
         run: |
-          cyclonedx-py requirements requirements.txt -o reports/sbom.cdx.json
-      - uses: actions/upload-artifact@v4
+          cyclonedx-py requirements requirements.txt --output-format json -o reports/sbom.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: security-scan-reports
           path: reports/
 
   security-regression-tests:
-    name: Automated Security Regression Suite
+    name: Security, Concurrency, Migration & App Suites
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-      - name: Run All Hardening & Application Suites
+      - name: Run All Security, Concurrency & Regression Suites
         env:
           TRAPWIRE_ENV: test
           TRAPWIRE_HW: off
-          TRAPWIRE_SECRET: test-ci-ephemeral-signing-secret-0123456789abcdef
-          TRAPWIRE_HASH_SALT: test-ci-ephemeral-hash-salt-0123456789
+          TRAPWIRE_SECRET: ci-regression-signing-key-0123456789abcdef
+          TRAPWIRE_HASH_SALT: ci-regression-hash-salt-0123456789abcdef
+          TRAPWIRE_AUDIT_HMAC_KEY: ci-regression-audit-hmac-0123456789abcdef
         run: |
-          pytest -v test_security_hardening.py
+          pytest -v test_security_hardening.py test_concurrency_and_migrations.py
           python test_hardware_triggering.py
           python test_audit_fixes.py
           python test_full_system.py
           python test_lab_attacks.py
+
+  browser-and-dast-e2e:
+    name: Playwright Browser E2E & Controlled HTTP Security Probe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          python -m playwright install chromium --with-deps
+      - name: Run Headless Chromium Browser E2E Suite
+        run: pytest -v test_browser_e2e.py
+      - name: Run Isolated Local OWASP ZAP Baseline & Header Probe
+        run: |
+          mkdir -p reports
+          chmod 777 reports
+          export TRAPWIRE_ENV=test TRAPWIRE_LAB_MODE=0 TRAPWIRE_HW=off
+          export TRAPWIRE_SECRET=ci-dast-ephemeral-signing-key-0123456789abcdef
+          export TRAPWIRE_HASH_SALT=ci-dast-ephemeral-hash-salt-0123456789abcdef
+          export TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18080,localhost:18080
+          python -m uvicorn app.main:app --host 127.0.0.1 --port 18080 &
+          UVICORN_PID=$!
+          trap "kill $UVICORN_PID || true" EXIT
+          sleep 3
+          curl -fsS http://127.0.0.1:18080/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/lab)" = "404"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/orders)" = "401"
+          curl -sI http://127.0.0.1:18080/company/login | grep -qi "Content-Security-Policy"
+          curl -sI http://127.0.0.1:18080/company/login | grep -qi "X-Frame-Options: DENY"
+          set +e
+          docker run --rm --network host -v "${{ github.workspace }}/reports:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://127.0.0.1:18080 -I -r zap-baseline.html -J zap-baseline.json
+          ZAP_RC=$?
+          set -e
+          echo "ZAP exit code=$ZAP_RC"
+          test "$ZAP_RC" -eq 0 -o "$ZAP_RC" -eq 2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dast-zap-reports
+          path: reports/
 
   mysql-integration:
     name: Real MySQL 8.0 Integration Suite
@@ -97,18 +150,18 @@ jobs:
       mysql:
         image: mysql:8.0
         env:
-          MYSQL_ROOT_PASSWORD: CiRoot!TestPassword#2026
+          MYSQL_ROOT_PASSWORD: CiVault!88xQ_2026_M9
           MYSQL_DATABASE: trapwire_ci_test
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h localhost -pCiRoot!TestPassword#2026"
+          --health-cmd="mysqladmin ping -h localhost -pCiVault!88xQ_2026_M9"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: |
@@ -123,28 +176,96 @@ jobs:
           TRAPWIRE_REQUIRE_MYSQL_TEST: "1"
           TRAPWIRE_SECRET: ci-mysql-integration-signing-secret-0123456789abcdef
           TRAPWIRE_HASH_SALT: ci-mysql-integration-hash-salt-0123456789abcdef
+          TRAPWIRE_AUDIT_HMAC_KEY: ci-mysql-integration-audit-hmac-0123456789abcdef
           TRAPWIRE_CORS_ORIGINS: http://127.0.0.1:8080
+          TRAPWIRE_ALLOWED_HOSTS: 127.0.0.1:8080,testserver
           MYSQL_HOST: 127.0.0.1
           MYSQL_PORT: "3306"
           MYSQL_USER: root
-          MYSQL_PASSWORD: CiRoot!TestPassword#2026
+          MYSQL_PASSWORD: CiVault!88xQ_2026_M9
           MYSQL_DATABASE: trapwire_ci_test
         run: pytest -v test_mysql_integration.py
 
   container-scan:
-    name: Docker Build, Runtime Verification & Trivy Scan
+    name: Docker Build, Container Runtime Tests & Trivy Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build Production & Honeypot Docker Images
         run: |
+          mkdir -p reports
           docker build -t trapwire:ci-scan .
           docker build -f Dockerfile.honeypot -t trapwire-honeypot:ci-scan .
-      - name: Run Trivy Vulnerability Scanner
-        uses: aquasecurity/trivy-action@0.28.0
+      - name: Verify Non-Root Execution, Fail-Closed 503, Live MySQL Runtime & Honeypot Isolation
+        run: |
+          test "$(docker run --rm --entrypoint id trapwire:ci-scan -u)" = "10001"
+          test "$(docker run --rm --entrypoint id trapwire-honeypot:ci-scan -u)" = "10002"
+          docker network create tw-ci-net
+          trap "docker rm -f tw-ci-prod tw-ci-prod-live tw-ci-mysql || true; docker network rm tw-ci-net || true" EXIT
+
+          # 1. Fail-closed DB check when MySQL is unreachable
+          docker run -d --name tw-ci-prod -p 127.0.0.1:18090:8080 \
+            -e TRAPWIRE_ENV=production -e TRAPWIRE_LAB_MODE=0 -e TRAPWIRE_HW=off \
+            -e TRAPWIRE_SECRET=ci-container-signing-secret-0123456789abcdef \
+            -e TRAPWIRE_HASH_SALT=ci-container-hash-salt-0123456789abcdef \
+            -e MYSQL_HOST=127.0.0.1 -e MYSQL_USER=trapwire -e MYSQL_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci \
+            -e TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18090 trapwire:ci-scan
+          sleep 3
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz)" = "503"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/lab)" = "404"
+          docker rm -f tw-ci-prod
+
+          # 2. Live MySQL container-to-container connectivity + in-container runtime assertions
+          docker run -d --name tw-ci-mysql --network tw-ci-net \
+            -e MYSQL_ROOT_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci mysql:8.0
+          for i in $(seq 1 30); do
+            if docker exec tw-ci-mysql mysqladmin ping -h localhost -pCiVault!88xQ_2026_M9 --silent; then break; fi
+            sleep 2
+          done
+          docker run -d --name tw-ci-prod-live --network tw-ci-net -p 127.0.0.1:18091:8080 \
+            -e TRAPWIRE_ENV=production -e TRAPWIRE_LAB_MODE=0 -e TRAPWIRE_HW=off \
+            -e TRAPWIRE_SECRET=ci-container-signing-secret-0123456789abcdef \
+            -e TRAPWIRE_HASH_SALT=ci-container-hash-salt-0123456789abcdef \
+            -e MYSQL_HOST=tw-ci-mysql -e MYSQL_PORT=3306 -e MYSQL_USER=root -e MYSQL_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci \
+            -e TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18091 trapwire:ci-scan
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:18091/healthz | grep -q '"db_engine":"mysql"'; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18091/healthz | grep -q '"lab_enabled":false'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/api/orders)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18091/lab)" = "404"
+          docker exec tw-ci-prod-live python -m app.provision_admin --help >/dev/null
+
+          # 3. Confirm honeypot image has zero database.py/auth.py/prod secrets baked in
+          docker run --rm --entrypoint python trapwire-honeypot:ci-scan -c "import os; assert not os.path.exists('app/database.py') and not os.path.exists('app/auth.py')"
+      - name: Run Trivy Filesystem & Container Vulnerability Scans + SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Run Trivy Image Scan (Production Image)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
           image-ref: trapwire:ci-scan
           format: table
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
+      - name: Generate Trivy Container SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: trapwire:ci-scan
+          format: cyclonedx
+          output: reports/container-sbom.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: container-security-reports
+          path: reports/

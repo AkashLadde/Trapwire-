@@ -168,7 +168,17 @@ def test_mysql_constraints_rollback_concurrency_hardware_and_backup_restore():
 
     snap = database.db_export_logical_backup()
     assert len(snap["tables"]["hardware_devices"]) == 1
+    # Wipe non-audit tables + clear active sessions & restore from checksummed snapshot
     with database._db_cursor(commit=True) as (_eng, cur):
-        cur.execute("DELETE FROM hardware_devices")
+        cur.execute("SET FOREIGN_KEY_CHECKS = 0")
+        for t in ("sessions", "security_tokens", "hardware_nonces", "hardware_devices", "users", "orders", "audit_logs"):
+            cur.execute(f"DELETE FROM `{t}`")
+        cur.execute("SET FOREIGN_KEY_CHECKS = 1")
     restored = database.db_restore_logical_backup(snap)
-    assert restored["hardware_devices"] == 1
+    assert restored["hardware_devices"] == 1 and restored["users"] >= 1
+    assert database.db_verify_audit_chain()["ok"] is True
+
+    # Verify concurrent audit writes maintain an unbroken HMAC chain under MySQL advisory locks
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        list(ex.map(lambda i: database.db_log_audit(event_type=f"mysql_conc_{i}", actor_username="lock_adm", outcome="success"), range(8)))
+    assert database.db_verify_audit_chain()["ok"] is True

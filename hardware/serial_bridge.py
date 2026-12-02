@@ -95,10 +95,12 @@ def ws_url_from_http(http_url):
 
 
 def _login_session(http_url: str) -> requests.Session:
-    """Authenticate serial relay session via env credentials (TRAPWIRE_RELAY_USER / TRAPWIRE_RELAY_PASS)."""
+    """Authenticate serial relay session via env credentials (TRAPWIRE_RELAY_USER / TRAPWIRE_RELAY_PASS / optional TOTP)."""
     sess = requests.Session()
+    sess.trust_env = False
     user = os.getenv("TRAPWIRE_RELAY_USER", "").strip()
     pw = os.getenv("TRAPWIRE_RELAY_PASS", "")
+    totp_secret = os.getenv("TRAPWIRE_RELAY_TOTP_SECRET", "").strip()
     if not user or not pw:
         print("[!] Set TRAPWIRE_RELAY_USER and TRAPWIRE_RELAY_PASS in environment for authenticated stream access.")
         return sess
@@ -112,7 +114,21 @@ def _login_session(http_url: str) -> requests.Session:
         headers={"X-CSRF-Token": csrf},
         timeout=5,
     )
-    if not resp.ok:
+    if resp.ok:
+        data = resp.json()
+        if data.get("mfa_required") and totp_secret:
+            import pyotp as _pyotp
+            mfa_resp = sess.post(
+                f"{http_url.rstrip('/')}/api/login/mfa",
+                json={"code": _pyotp.TOTP(totp_secret).now()},
+                headers={"X-CSRF-Token": data.get("csrf_token") or csrf},
+                timeout=5,
+            )
+            if not mfa_resp.ok:
+                print(f"[!] Serial relay MFA verification failed: HTTP {mfa_resp.status_code}")
+        elif data.get("mfa_required"):
+            print("[!] Serial relay user requires MFA — set TRAPWIRE_RELAY_TOTP_SECRET in env.")
+    else:
         print(f"[!] Serial relay login failed: HTTP {resp.status_code}")
     return sess
 

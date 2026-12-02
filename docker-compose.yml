@@ -12,8 +12,8 @@ services:
       MYSQL_USER: ${MYSQL_USER:-trapwire_svc}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in env}
     networks:
-      - trapwire_internal
-    # Do NOT expose MySQL 3306 to host/public interfaces in production
+      - trapwire_db_net
+    # Isolated internal-only network: db has zero direct outbound/host exposure
     volumes:
       - trapwire_mysql:/var/lib/mysql
     security_opt:
@@ -31,7 +31,8 @@ services:
       db:
         condition: service_healthy
     networks:
-      - trapwire_internal
+      - trapwire_db_net
+      - trapwire_edge
     environment:
       TRAPWIRE_ENV: ${TRAPWIRE_ENV:-production}
       TRAPWIRE_LAB_MODE: ${TRAPWIRE_LAB_MODE:-0}
@@ -40,7 +41,9 @@ services:
       TRAPWIRE_SECRET: ${TRAPWIRE_SECRET:?Set strong 32+ char TRAPWIRE_SECRET}
       TRAPWIRE_HASH_SALT: ${TRAPWIRE_HASH_SALT:?Set strong 24+ char TRAPWIRE_HASH_SALT}
       TRAPWIRE_MFA_KEY: ${TRAPWIRE_MFA_KEY:-}
+      TRAPWIRE_AUDIT_HMAC_KEY: ${TRAPWIRE_AUDIT_HMAC_KEY:-}
       TRAPWIRE_CORS_ORIGINS: ${TRAPWIRE_CORS_ORIGINS:-http://127.0.0.1:8080}
+      TRAPWIRE_ALLOWED_HOSTS: ${TRAPWIRE_ALLOWED_HOSTS:-127.0.0.1:8080,localhost:8080}
       MYSQL_HOST: db
       MYSQL_PORT: "3306"
       MYSQL_USER: ${MYSQL_USER:-trapwire_svc}
@@ -59,7 +62,10 @@ services:
       - trapwire_dpb:/app/dpb_storage
 
 networks:
-  trapwire_internal:
+  trapwire_db_net:
+    driver: bridge
+    internal: true
+  trapwire_edge:
     driver: bridge
     internal: false
 

@@ -1,0 +1,54 @@
+title = "TRAPWIRE Gitleaks Policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Narrow baseline allowlist ONLY for pre-Phase-3 historical prototype commits already scheduled for rotation and intentional non-production lab decoy literals."
+
+# Pre-remediation & historical commits prior to Phase 3 cleanup (documented in SECRET_ROTATION_PLAN.md;
+# Git history is NOT rewritten without explicit Checkpoint C owner approval).
+# Every commit added from Phase 3 onward MUST pass with ZERO leaked credentials.
+commits = [
+  "91d52c271b507e787abcff37c8a229f22634e4a6",
+  "86c5c037d25d42746d9deb6819241296bcf23410",
+  "cf048f6e26cdf7f0d07546b0f362f0162d7ff22b",
+  "f9535700c666324d59b2cfd5bfb58285c17fba79",
+  "3ded7a2cbecbc8d8fab23a230219f386625dd43a",
+  "3000399a3fb68003b4e7793efd71da0a61d8d94d",
+  "645ebaf875153fad0c7b0745ad58caf34d95e396",
+  "d55188d11c9b2e2ab4312b85a679cee26640b04a",
+  "76777c9bd504dd6611f80681bb5bc8d574d0c188",
+  "b56fbdee87cdbdd078fb4af63672ed397613f7ad",
+  "8684da5ef8b40fc2417921a5d57d322c01d2314d",
+  "e149dba780be82be2ec76732477625ae4216cc73",
+  "44c3dc6c16bdc2d9c62d647a0b95dcbe09e32ac4",
+  "814e9915a85867db3ee24f87565ed395fab89a8a",
+  "3f84a1b3a2f4a3bc5e4f79cdee47d3283dd5638f",
+  "7a56fe898efa2cab6f5457ca4177fd1904d43009",
+  "8eb2e9b9de297881f6187d26d9b90e007a69652f",
+  "b71e1c3c934479b55a8efd14004bd1857df6290f",
+  "8f70d961953d9a525d871d0ad06268a934771fc7",
+  "89da7e03806ec9615a7179f76525def0f9fd82e",
+  "37c75c67b8030ca85ca9d6cecc301a6b94aa084f",
+  "50228182301285ee1e1fbdc20f94cb89681b56d8",
+  "36af0086bbfa814667aafd342e4d019c07c534a0",
+]
+
+# Intentional decoy literals (lab simulator), denylist password constants, and Arduino user placeholder ONLY
+# (No entire files or modules are blanket-excluded.)
+regexes = [
+  '''YOUR_WIFI_PASSWORD''',
+  '''YOUR_WIFI_SSID''',
+  '''DECOY-aws-secret-do-not-use-anywhere''',
+  '''DECOY-aws-secret-vault-token''',
+  '''TRAPWIRE-DECOY-HONEYTOKEN-KEY-NOT-REAL''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''Admin@2026!''',
+  '''rootpass''',
+  '''strongpass''',
+  '''CiVault!88xQ_2026_M9''',
+  '''ci-(?:regression|dast-ephemeral|mysql-integration|container)-(?:signing-(?:key|secret)|hash-salt|audit-hmac)-0123456789abcdef''',
+  '''ConcTest(?:SecretKey|HashSalt|AuditHmacKey)-0123456789ABCDEF-Isolated!''',
+  '''BrowserE2E(?:SecretKey|HashSalt)-0123456789ABCDEF!''',
+]
