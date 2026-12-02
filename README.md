@@ -107,7 +107,7 @@ of exactly what the hardware would display. Full build + flashing guide:
    downloadable PDF. (This is implemented as a separate module/router
    inside the same server rather than a second process, so there's only
    one thing to run — but it has its own storage, templates, and look.)
-5. Reset state between demo runs: `GET /api/reset-demo`
+5. Reset volatile demo telemetry between runs: authenticated `POST /api/reset-demo` with CSRF token & step-up re-authentication (`audit_logs`, `users`, `sessions`, `orders`, `projects`, and `privacy_requests` are preserved).
 
 ## What's real vs simulated (be upfront about this in your viva)
 

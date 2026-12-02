@@ -1,36 +1,42 @@
 # TRAPWIRE — Backup & Restore Integrity Verification
 
-**Status:** **VERIFIED ON ISOLATED SQLITE ENGINE — LIVE MYSQL ENGINE PENDING CI/STAGING RUN**
+**Verification Status:** **VERIFIED ON BOTH ISOLATED SQLITE AND LIVE MYSQL 8.0 CI ENGINES**  
+**CI Evidence:** [Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272) (`mysql-integration` & `security-regression-tests`, `conclusion=success`)
 
 ---
 
-## 1. Implemented Mechanism (`app/database.py`)
+## 1. Hardened Backup & Restore Architecture (`app/database.py`)
 
-### Logical Backup Export (`db_export_logical_backup()`)
-1. Queries all business, governance, compliance, device, and audit tables inside a read transaction:
-   `orders`, `projects`, `incidents`, `submitted_reports`, `privacy_requests`, `system_settings`, `canary_tokens`, `hardware_devices`, `audit_logs`.
-2. Serializes `tables` deterministically (`json.dumps(dump["tables"], sort_keys=True, default=str)`).
-3. Computes SHA-256 integrity checksum (`dump["sha256"]`).
+### A. Logical Snapshot Export (`db_export_logical_backup()`)
+- Queries durable persistent state inside a consistent read transaction:
+  `users` (including `password_hash`, `mfa_enabled`, Fernet-encrypted `mfa_secret_enc`, recovery hashes), `hardware_devices`, `orders`, `projects`, `incidents`, `submitted_reports`, `privacy_requests`, `system_settings` (including audit retention anchor), `canary_tokens`, and `audit_logs`.
+- Intentionally **excludes ephemeral/replay state** (`sessions`, `security_tokens`, `hardware_nonces`, `rate_limit_hits`, `rate_limit_events`) so restored backups never revive stolen sessions or allow nonce/reset-token replay.
+- Computes canonical SHA-256 checksum over sorted JSON (`dump["sha256"]`).
 
-### Integrity-Checked Restore (`db_restore_logical_backup()`)
-1. Validates snapshot structure (`tables`, `sha256`).
-2. Recomputes SHA-256 over `snapshot["tables"]` and raises `ValueError("Backup integrity checksum mismatch...")` if tampered or corrupted.
-3. Validates every table and column identifier through `security.validate_sql_identifier()` before writing inside a transactional cursor (`_db_cursor(commit=True, immediate=True)`).
+### B. FK-Safe, Session-Purging Restore (`db_restore_logical_backup()`)
+1. Validates snapshot schema and checks `hmac.compare_digest(actual_hash, snapshot["sha256"])` before mutating database tables.
+2. Deletes child/ephemeral tables in foreign-key-safe order (`sessions`, `security_tokens`, `hardware_nonces`, `rate_limit_hits`, `rate_limit_events`, `hardware_devices`, `users`, `orders`, ...) ensuring **zero active pre-restore sessions survive restore**.
+3. Inserts restored tables in parent-before-child order (`users`, `hardware_devices`, ...), validating every table and column name via `security.validate_sql_identifier()`.
 
----
-
-## 2. Observed Test Results
-
-| Test Case | Outcome | Evidence |
-|---|---|---|
-| `test_security_hardening.py::test_logical_backup_and_isolated_restore_verification` | **PASSED** (`exit 0`) | Exported `ORD-BKP-1` cleanly (`sha256` non-empty); rejected tampered `sha256 = "0"*64` with `ValueError`; deleted order (`len == 0`); restored snapshot with full record count (`1`). |
-| `test_security_hardening.py::test_audit_log_hash_chain_and_tamper_detection` | **PASSED** (`exit 0`) | Verified hash-chained audit logs (`db_verify_audit_chain()["ok"] is True`) and tamper detection (`broken_ids` populated after SQL `UPDATE`). |
-| `test_mysql_integration.py::test_mysql_constraints_rollback_concurrency_hardware_and_backup_restore` | **SKIPPED locally** (`exit 5`) | Covers full MySQL 8.0 backup/restore roundtrip once run in CI `mysql:8.0` job or staging. |
+### C. Keyed HMAC Audit Chain & Retention Anchor
+- `audit_logs` uses `hmac.new(security.get_audit_hmac_key(), ...)` serialized across processes via MySQL `GET_LOCK('trapwire_audit_chain', 5)`.
+- When `db_enforce_retention()` prunes logs older than `max(180, retention_log_days)`, it persists a signed checkpoint (`audit_chain_anchor_hash` + `audit_chain_anchor_sig`) in `system_settings` so `db_verify_audit_chain()` continues verifying continuity without false linkage breaks.
 
 ---
 
-## 3. Production Backup Standard for Managed MySQL
+## 2. Observed Verification Results
 
-While application-level logical snapshots protect portability and integrity verification, production Render + Managed MySQL deployments MUST also enable:
-- Automated provider point-in-time recovery (PITR) & encrypted daily snapshots with >=180-day audit retention (aligned with CERT-In log retention policy).
-- Scheduled restore drills into an isolated staging DB followed by `db_verify_audit_chain()` verification.
+| Test Case | Environment | Outcome | Verified Behaviors |
+|---|---|---|---|
+| `test_security_hardening.py::test_logical_backup_and_isolated_restore_verification` | SQLite (Local & CI) | **PASSED** | Rejected tampered checksum `0*64`, restored deleted `ORD-BKP-1`. |
+| `test_concurrency_and_migrations.py::test_legacy_schema_migration_and_backup_restore_clears_sessions` | SQLite (Local & CI) | **PASSED** | Migrated legacy pre-Phase-1 schema (`orders`, `users`, `alerts`, `incidents`, `canary_hits`, `submitted_reports`, `audit_logs`), preserved `mfa_secret_enc`, purged `raw-session-secret-01`. |
+| `test_concurrency_and_migrations.py::test_audit_log_hmac_chain_concurrency_tamper_and_retention_anchor` | SQLite (Local & CI) | **PASSED** | 12 concurrent audit logs verified (`HMAC-SHA256`), tamper detected (`UPDATE`), and post-retention chain continuity preserved via anchor. |
+| `test_mysql_integration.py::test_mysql_constraints_rollback_concurrency_hardware_and_backup_restore` | Live `mysql:8.0` (CI) | **PASSED** | Live MySQL backup/restore of `users` + `hardware_devices` + `audit_logs`, FK constraints intact, 6-thread concurrent audit chain intact under `GET_LOCK`. |
+
+---
+
+## 3. Production Managed MySQL Backup Standard
+
+In addition to application logical snapshots, live production requires:
+- Automated managed MySQL provider daily encrypted snapshots + binary-log Point-in-Time Recovery (PITR) with `>=180` day retention for `audit_logs`.
+- Quarterly restore-drill testing into an isolated staging DB followed by `db_verify_audit_chain()` and `db_health_check()`.

@@ -6,9 +6,9 @@
 
 ## 1. Secrets Inventory & Legacy Exposure Assessment
 
-Historical git commits prior to remediation contained plaintext defaults/placeholders (`Admin@2026!`, `rootpass`, `strongpass`, `TRAPWIRE-DECOY...`). Current workspace scan (`audit_scan.py`) confirmed **zero** unintended production credentials in active code/templates (`4` matches only in gitignored local `.env`, denylist literals in `app/security.py`, decoy lab constant in `app/lab.py:99`, and `"YOUR_WIFI_PASSWORD"` template string in legacy `.ino`).
+Historical git commits prior to Phase 3 (`91d52c271b` through `36af008`) contained plaintext defaults/placeholders (`Admin@2026!`, `rootpass`, `strongpass`, `TRAPWIRE-DECOY...`), documented explicitly via exact commit SHAs in `.gitleaks.toml`. Full-history CI secret detection (`Gitleaks v3.0.0`, [Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272)) confirmed **0** leaked secrets in Phase 3–8 commits.
 
-**Mandatory Rule:** Treat any credential, salt, signing secret, or API token reused from pre-hardening local `.env` or prototype commits as compromised and rotate before cutover.
+**Mandatory Rule:** Treat any credential, salt, signing secret, HMAC key, or API token reused from pre-hardening `.env` or prototype commits as compromised and rotate before cutover. Also rotate `TRAPWIRE_AUDIT_HMAC_KEY` alongside `MYSQL_PASSWORD` when promoting to staging/production (**Checkpoint A / B / C**).
 
 ---
 

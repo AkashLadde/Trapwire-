@@ -6,10 +6,10 @@
 
 ## 1. Pre-Cutover Backup & Readiness Checklist
 
-1. Confirm all `.github/workflows/security.yml` jobs pass on `security/production-hardening`.
-2. Take an **immutable pre-migration snapshot** of Managed MySQL (provider backup + logical export via `database.db_export_logical_backup()`).
+1. Confirm all 6 `.github/workflows/security.yml` jobs pass on `security/production-hardening` (verified green on [Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272)).
+2. Take an **immutable pre-migration snapshot** of Managed MySQL (provider backup + logical export via `database.db_export_logical_backup()`, which includes `users`, MFA ciphers, `hardware_devices`, `orders`, `audit_logs` while stripping ephemeral sessions).
 3. Record exact previous production Git commit SHA on `main` (`37c75c67b8030ca85ca9d6cecc301a6b94aa084f`) and previous Render deployment revision ID.
-4. Confirm all required `render.yaml` secrets (`TRAPWIRE_SECRET`, `TRAPWIRE_HASH_SALT`, `TRAPWIRE_MFA_KEY`, `MYSQL_*`, `MYSQL_SSL_CA`, `TRAPWIRE_ALLOWED_HOSTS`, `TRAPWIRE_CORS_ORIGINS`) are populated in Render.
+4. Confirm all required `render.yaml` secrets (`TRAPWIRE_SECRET`, `TRAPWIRE_HASH_SALT`, `TRAPWIRE_MFA_KEY`, `TRAPWIRE_AUDIT_HMAC_KEY`, `MYSQL_*`, `MYSQL_SSL_CA`, `TRAPWIRE_ALLOWED_HOSTS`, `TRAPWIRE_CORS_ORIGINS`) are populated in Render.
 
 ---
 

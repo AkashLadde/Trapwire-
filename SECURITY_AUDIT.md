@@ -12,11 +12,11 @@ Prior to this hardening engagement, TRAPWIRE exhibited multiple Critical and Hig
 
 Every identified application-level finding was remediated in code across `app/security.py`, `app/auth.py`, `app/provision_admin.py`, `app/main.py`, `app/database.py`, `app/dpb.py`, `app/reports.py`, `app/lab.py`, `app/attacker_server.py`, `app/state.py`, `app/data.py`, `templates/*`, `static/js/*`, `static/css/*`, `Dockerfile`, `docker-compose.yml`, `render.yaml`, `.env.example`, and `.github/workflows/security.yml`, and verified with automated regression tests against isolated temporary SQLite databases.
 
-**Honest Residual Limitations:**  
-- No external certification (ISO/IEC 27001, SOC 2, DPDP certification, or CERT-In audit sign-off) is claimed by this report.
-- `pip-audit`, `bandit`, `semgrep`, `gitleaks`, `trivy`, and `docker` were not installed in the local audit workstation (`command` checks returned `False`); CI workflows were authored in `.github/workflows/security.yml` to run them on push/PR.
-- Local MySQL was offline (`localhost:3306` unreachable), so integration test suites ran against isolated temporary SQLite databases while MySQL cursor mapping and SQL identifier validation were covered via unit tests.
-- Historical commits prior to `security/production-hardening` still retain old credential literals and decoy secrets in Git history (see Section 5).
+**Honest Residual Limitations (Updated Post-Phase 3–8 CI Verification):**  
+- No external certification (ISO/IEC 27001, SOC 2, DPDP certification, or CERT-In audit sign-off) is claimed by this report; AI-assisted verification and automated scanners do not replace an independent human penetration test.
+- Local Windows workstation lacks Docker/MySQL/Trivy/Gitleaks (`is_admin=False`), so live `mysql:8.0`, Docker builds, Trivy image/fs, Gitleaks, Playwright Chromium E2E, and OWASP ZAP baseline were verified in Ubuntu GitHub Actions ([Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272) — **6/6 jobs passed**).
+- Historical commits prior to Phase 3 (`91d52c271b`–`36af008`) still retain legacy credential literals in git history; rotate any exposed historical credentials and evaluate history rewriting under **Checkpoint C** (`SECRET_ROTATION_PLAN.md`).
+- Live staging/production Managed MySQL TLS provisioning (`MYSQL_SSL_CA`), Render `sync: false` secrets, and physical ESP32/Pi hardware connection remain pending operator approval (**Checkpoints A–E**).
 
 ---
 
@@ -57,8 +57,8 @@ Every identified application-level finding was remediated in code across `app/se
 
 ---
 
-## 5. Outstanding Operational Follow-Ups (Outside Code)
+## 5. Outstanding Operational Checkpoints (Outside Code)
 
-1. **Rotate Any Historically Committed Credentials & Secrets:** Because legacy values (`Admin@2026!`, `rootpass`, `strongpass`, `TRAPWIRE-DECOY...`) appear in older Git commits (`89da7e0380` through `91d52c271b`), treat any reused password/salt from prior deployments as compromised, generate fresh secrets before deploying, and optionally run `git filter-repo` / BFG Repo-Cleaner on history if the repo was ever public.
-2. **Run CI Security Scanners:** Execute `.github/workflows/security.yml` on GitHub Actions (or install `pip-audit`, `bandit`, `gitleaks`, and `trivy` locally) before promoting `security/production-hardening` to production.
-3. **Verify Managed MySQL TLS:** Configure `MYSQL_SSL_CA` and test `startup` connection logs against the live MySQL instance prior to production cutover.
+1. **Rotate Any Historically Committed Credentials & Secrets (Checkpoint C):** Because legacy values (`Admin@2026!`, `rootpass`, `strongpass`, `TRAPWIRE-DECOY...`) appear in older Git commits (`91d52c271b` through `36af008`), treat any reused password/salt from prior deployments as compromised, generate fresh secrets before deploying, and decide whether to run `git filter-repo` / BFG Repo-Cleaner on history before public release.
+2. **Continuous CI Security Gates Verified:** All 6 jobs in [`.github/workflows/security.yml`](.github/workflows/security.yml) (Gitleaks, Bandit, Semgrep, `pip-audit`, CycloneDX SBOM, Playwright E2E, OWASP ZAP baseline, live `mysql:8.0`, Docker runtime, Trivy image/fs) passed on GitHub Actions ([Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272)).
+3. **Provision Managed MySQL TLS & Render Secrets (Checkpoints A, B, D, E):** Configure Managed MySQL + `MYSQL_SSL_CA` (`MYSQL_SSL_VERIFY_IDENTITY=true`) and Render `sync: false` secrets before staging cutover and production merge.

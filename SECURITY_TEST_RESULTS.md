@@ -1,30 +1,28 @@
-# TRAPWIRE — Security & Regression Test Results (Updated Phase 2)
+# TRAPWIRE — Automated Security & Regression Test Results
 
-**Verification Date:** 2026-12-02  
-**Git Branch:** `security/production-hardening`  
-**Execution Scope:** All Python/pytest suites ran on localhost against isolated temporary SQLite databases (`tempfile.TemporaryDirectory`) and ephemeral local sockets. **Zero requests were sent to `https://trapwire-e573.onrender.com/`.**  
-**Currency:** Every test suite and scanner check below was executed **after the final code edit**.
+**Verification Branch:** `security/production-hardening`  
+**Local Run Scope:** Isolated per-test SQLite DBs + ephemeral `127.0.0.1` ports + headless Microsoft Edge Chromium (Playwright `1.65.3`).  
+**Cloud CI Verification:** [GitHub Actions Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272) (Commit `37c1b0c`, all 6 jobs `conclusion=success`).  
+**Production Safety:** Zero requests executed against `https://trapwire-e573.onrender.com/`.
 
 ---
 
-## 1. Automated Python Security & Functional Suites
+## 1. Automated Python & Browser Suites
 
-| Suite / Command | Scope Covered | Latest Result | Exact Outcome |
+| Suite / Command | Scope Verified | Local Result | CI Result (`46852813272`) |
 |---|---|---|---|
-| `pytest -v test_security_hardening.py` | Phase 1 controls + Phase 2 fail-closed prod MySQL check, mandatory privileged MFA onboarding & disable block, TOTP replay block, concurrent recovery code single-use, MFA key rotation, per-device hardware nonce replay/revocation, WebSocket mid-stream session revocation (`4401`), hash-chained audit logs & tamper detection, checksummed backup/restore, IPv6-mapped/obfuscated SSRF, host & streamed body limits | **PASSED** (Exit `0`, `32.36s`) | **29 passed, 0 failed** (2 deprecation warnings) |
-| `python test_hardware_triggering.py` | Silence on 10 login/session events, single frame per SQLi, 10 attack vectors, mute/silence/BOOT ack, authenticated HTTP integration | **PASSED** (Exit `0`) | **4/4 sections passed, 0 failed** |
-| `python test_audit_fixes.py` | Salted SHA-256 export, empty export `[]`, `PyMySQL` `DictCursor` order mapping, fail-closed endpoints, admin MFA login, zero polling false alerts, no fabricated hardware nodes, CRUD & route hygiene | **PASSED** (Exit `0`) | **16 passed, 0 failed** |
-| `python test_full_system.py` | E2E landing page, fail-closed auth, redacted lab telemetry, admin MFA workflow + hashed export + registered canary hit + DPDP reports | **PASSED** (Exit `0`) | **3/3 workflows passed, 0 failed** |
-| `python test_lab_attacks.py` | Live localhost ephemeral `uvicorn` HTTP lab verification (SQLi, XSS, IDOR, LFI sandbox, SSRF allowlist & metadata block, authenticated SOC alerts, DPDP draft) | **PASSED** (Exit `0`) | **22 passed, 0 failed** |
-| `pytest -v -rs test_mysql_integration.py` | Real `PyMySQL` / MySQL 8.0 concurrency, FK, rollback, hardware & backup verification | **SKIPPED** (Exit `5`, `5.02s`) | **1 skipped** (`Live MySQL server not reachable on workstation`) |
+| `pytest -v test_security_hardening.py` | Fail-closed prod config & degraded `503` lifespan DB outage, zero leaked default creds, bcrypt/policy, lockout/unlock, reset token single-use, MFA onboarding/bypass/replay/rotation, RBAC/CSRF/Origin, CSP/headers/CORS, WS auth & revocation, ReportLab XML/CSV escaping, CSPRNG canaries, SSRF IPv4/IPv6/obfuscated, host/body cap, prod lab `404`, DPDP erasure/retention, audit hash chain, checksummed backup/restore, hardware nonce/revocation (**30 tests**) | **30 passed, 0 failed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613340`) |
+| `pytest -v test_concurrency_and_migrations.py` | Multi-thread race resistance (TOTP replay, recovery codes, lockout, DB rate limits, HW nonces), concurrent HMAC audit chain + retention anchor, legacy schema migration (`orders` + `users` columns) + session purge on restore, SSRF pre-connect DNS pinning (`safe_http_get`), instant mid-stream WS close `4401` (**4 tests**) | **4 passed, 0 failed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613340`) |
+| `pytest -v test_browser_e2e.py` | Headless browser E2E (`127.0.0.1` ephemeral Uvicorn): landing redirect, inline MFA SVG QR enrollment, customer order creation, step-up re-auth `#reauthModal` trigger on export, Security Governance posture rendering (no fake badges), silent attacker login + console `help`, strict URL-level HTTP>=400 + JS error + `securitypolicyviolation` CSP gates (**1 comprehensive E2E test**) | **1 passed, 0 failed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613438` + OWASP ZAP baseline) |
+| `pytest -v test_mysql_integration.py` | Live `mysql:8.0` persistence, InnoDB `FOR UPDATE` locking, FK rejection, rollback, hardware nonces, `GET_LOCK` audit HMAC chain, DPDP erasure & backup/restore (**2 integration suites**) | **SKIPPED locally** (`exit 5`, no local MySQL daemon) | **PASSED** (`exit 0` under `TRAPWIRE_REQUIRE_MYSQL_TEST=1`, Job `143361613336`) |
+| `python test_hardware_triggering.py` | Zero hardware alarm on 10 login/session events, single frame per attack, 10 attack vectors, mute/silence/BOOT ack, authenticated HTTP integration | **4/4 sections passed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613340`) |
+| `python test_audit_fixes.py` | Salted SHA-256 export, `DictCursor` order mapping, fail-closed endpoints, MFA login, zero polling false alerts, honest hardware status, path traversal blocks, CRUD + re-auth | **16 passed, 0 failed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613340`) |
+| `python test_full_system.py` | Landing/fail-closed checks, lab password redaction, E2E admin MFA + order + hashed export + registered canary hit + DPDP reports | **3/3 workflows passed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613340`) |
+| `python test_lab_attacks.py` | Ephemeral Uvicorn HTTP lab tests: SQLi boolean/UNION, stored/reflected XSS inside isolated decoys, IDOR, LFI sandbox boundary, SSRF decoy/metadata block, authenticated SOC alerts, DPDP draft | **22 passed, 0 failed** (`exit 0`) | **PASSED** (`exit 0`, Job `143361613340`) |
 
 ---
 
-## 2. SAST, SCA, SBOM, JS Syntax & Secret Hygiene Summary
+## 2. Combined Local `pytest` Totals
 
-- **`pip-audit -r requirements.txt --strict`**: **PASSED** (`exit 0`, `No known vulnerabilities found`; upgraded from 12 initial CVEs).
-- **`cyclonedx-py requirements requirements.txt`**: **PASSED** (`exit 0`, CycloneDX `1.6`, `17` pinned components).
-- **`bandit -r app/ hardware/ -x app/lab.py -lll -ii`**: **PASSED** (`exit 0`, `6962` LOC: `0` High, `0` non-allowlisted Medium outside parameterized `app/database.py` `B608` [83], `33` Low).
-- **`semgrep scan ... --exclude app/lab.py --error`** (isolated venv): **PASSED** (`exit 0`, `258` rules across `28` files, `0` findings; unfiltered scan flags only `app/lab.py:156` decoy shadow text).
-- **`node --check` JS checks**: **PASSED** (`exit 0` on `company.js`, `workspace.js`, `attacker_terminal.js`).
-- **Workspace & History Secret Scan**: `0` inline HTML handlers, `0` external CDNs, `0` unintended prod secrets in HEAD (`gitleaks`, `docker`, `trivy`, and live MySQL daemon require CI / non-workstation environment; see `SECURITY_SCAN_RESULTS.md` and `DEPLOYMENT_BLOCKERS.md`).
+- **Local Isolated Pytest Total (`test_security_hardening.py` + `test_concurrency_and_migrations.py` + `test_browser_e2e.py`):** **`35 passed, 0 failed`** (`83.42s`, 2 benign third-party deprecation notices from `starlette.testclient`/`reportlab`).
+- **Cloud CI Total (`Run 46852813272`):** **All 6 CI jobs passed (`100%`)** including live `mysql:8.0`, Playwright Chromium E2E, OWASP ZAP baseline, Gitleaks, Bandit, Semgrep, `pip-audit`, CycloneDX SBOM, Docker runtime checks, and Trivy image/fs gates.

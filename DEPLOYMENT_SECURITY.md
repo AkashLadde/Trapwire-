@@ -78,7 +78,7 @@ python -m app.provision_admin \
 
 ---
 
-## 6. Remote Git Push & CI Gate Notes
+## 6. Remote Git Push & CI Gate Status
 
-- GitHub Actions security checks are defined in `.github/workflows/security.yml` (`gitleaks`, `bandit`, `pip-audit`, `pytest`, Docker build + `trivy`).
-- Local push attempt note: Verify outbound TLS trust to GitHub on the workstation (`schannel` corporate/root certificate trust observed earlier blocked TLS handshake cleanly without disabling TLS checks — never set `http.sslVerify false`).
+- GitHub Actions security checks are defined in [`.github/workflows/security.yml`](.github/workflows/security.yml) (6 jobs: Gitleaks, Bandit+Semgrep+`pip-audit`+SBOM, Security/Concurrency Suites, Playwright E2E + OWASP ZAP baseline, Live `mysql:8.0` Integration, Docker Runtime + Trivy `CRITICAL,HIGH` + SBOM) — verified **6/6 green** in [Run `46852813272`](https://github.com/AkashLadde/Trapwire-/actions/runs/46852813272).
+- Git TLS verification uses repo-local `http.sslBackend=openssl` with full certificate verification intact (`GITHUB_TLS_REMEDIATION.md`); never disable `http.sslVerify`.
