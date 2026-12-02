@@ -251,6 +251,8 @@ jobs:
 
           # 3. Confirm honeypot image has zero database.py/auth.py/prod secrets baked in
           docker run --rm --entrypoint python trapwire-honeypot:ci-scan -c "import os; assert not os.path.exists('app/database.py') and not os.path.exists('app/auth.py')"
+          st_paths=$(docker run --rm --entrypoint sh trapwire:ci-scan -c "find /usr /root /home /app -iname '*setuptools*' 2>/dev/null | head -n 40 | tr '\n' ' '" || true)
+          echo "::notice title=Container setuptools paths::$st_paths"
       - name: Run Trivy Filesystem & Container Vulnerability Scans + SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -296,14 +298,16 @@ jobs:
               data = json.load(open(rpt))
               for r in data.get("Results", []):
                   tgt = r.get("Target", "")
+                  pkg_map = {p.get("ID", ""): p.get("FilePath", "") for p in (r.get("Packages") or [])}
                   for v in r.get("Vulnerabilities", []) or []:
                       pkg = v.get("PkgName", "")
                       inst = v.get("InstalledVersion", "")
                       fix = v.get("FixedVersion", "")
                       vid = v.get("VulnerabilityID", "")
                       sev = v.get("Severity", "")
-                      ppath = v.get("PkgPath", "")
-                      msg = f"{rpt} | {tgt} | {pkg}=={inst} ({ppath}) fix={fix} | {vid} ({sev})"
+                      ppath = v.get("PkgPath") or pkg_map.get(v.get("PkgID", ""), "")
+                      layer = (v.get("Layer") or {}).get("CreatedBy", "")[:120]
+                      msg = f"{rpt} | {tgt} | {pkg}=={inst} path={ppath} fix={fix} | {vid} ({sev}) | layer={layer}"
                       print(f"::error title=Trivy {sev}::{msg}")
                       hits.append(msg)
           print(f"Total fixable CRITICAL/HIGH image CVEs (prod+honeypot): {len(hits)}")
