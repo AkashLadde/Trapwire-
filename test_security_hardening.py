@@ -799,3 +799,28 @@ def test_ssrf_ipv6_mapped_and_obfuscated_ip_and_host_and_body_cap(monkeypatch: p
     r_big = client.post("/api/login", content=b'{"username":"a","password":"' + b"x" * 200 + b'"}', headers={"Content-Type": "application/json"})
     assert r_big.status_code == 413
     monkeypatch.setattr(security, "MAX_BODY_BYTES", orig_max)
+
+
+def test_production_lifespan_serves_503_when_mysql_unreachable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    prod_db_file = tmp_path / "forbidden_lifespan_prod.db"
+    monkeypatch.setattr(database, "DB_PATH", str(prod_db_file))
+    monkeypatch.setattr(database, "get_mysql_connection", lambda: None)
+    monkeypatch.setenv("TRAPWIRE_ENV", "production")
+    monkeypatch.setenv("TRAPWIRE_LAB_MODE", "0")
+    monkeypatch.setenv("TRAPWIRE_HW", "off")
+    monkeypatch.setenv("TRAPWIRE_SECRET", "ProdSecretKey-0123456789ABCDEF-Secure!")
+    monkeypatch.setenv("TRAPWIRE_HASH_SALT", "ProdHashSalt-0123456789ABCDEF!")
+    monkeypatch.setenv("TRAPWIRE_ALLOWED_HOSTS", "testserver")
+    monkeypatch.setenv("TRAPWIRE_CORS_ORIGINS", "https://testserver")
+    monkeypatch.setenv("MYSQL_HOST", "127.0.0.1")
+    monkeypatch.setenv("MYSQL_USER", "trapwire")
+    monkeypatch.setenv("MYSQL_PASSWORD", "Strong!ProdDbPass#2026")
+    monkeypatch.setenv("MYSQL_DATABASE", "trapwire_db")
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        hz = client.get("/healthz")
+        assert hz.status_code == 503
+        hz_data = hz.json()
+        assert hz_data["db_ok"] is False and hz_data["db_engine"] == "mysql"
+        assert client.get("/lab").status_code == 404
+    assert not prod_db_file.exists(), "Production lifespan degraded mode must NEVER create a SQLite fallback DB"

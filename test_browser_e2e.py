@@ -165,8 +165,10 @@ def test_playwright_end_to_end_workflows_and_csp(tmp_path: Path, monkeypatch: py
 
             # 5. Navigate Security Governance tab & verify real posture labels render (zero fake badges)
             page.click('[data-tab="security-admin"]')
-            page.wait_for_selector("#secConfigSummary", timeout=5000)
-            time.sleep(0.4)
+            page.wait_for_function(
+                "() => (document.querySelector('#secConfigSummary')?.innerText || '').includes('Audit Log Integrity')",
+                timeout=8000,
+            )
             sec_text = page.inner_text("#secConfigSummary")
             assert "Audit Log Integrity" in sec_text
             assert "ISO 27001 Certified" not in page.inner_text("body")

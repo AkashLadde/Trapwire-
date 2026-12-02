@@ -66,6 +66,8 @@ DB_ENGINE = "uninitialized"  # "mysql" | "sqlite"
 _MYSQL_POOL: queue.Queue = queue.Queue(maxsize=12)
 _POOL_LOCK = threading.Lock()
 _POOL_KEY: Optional[tuple] = None
+_MYSQL_SCHEMA_LOCK = threading.Lock()
+_MYSQL_SCHEMA_KEY: Optional[tuple] = None
 _AUDIT_LOCK = threading.Lock()
 
 
@@ -240,6 +242,13 @@ def _db_cursor(commit: bool = False, immediate: bool = False):
     """Yield (engine, cursor) cleanly. Production fails closed rather than falling back to SQLite."""
     global DB_ENGINE
     if DB_ENGINE == "mysql" or not is_sqlite_fallback_allowed():
+        if not is_sqlite_fallback_allowed() and get_mysql_connection is _DEFAULT_GET_MYSQL:
+            cfg = _effective_mysql_params()
+            skey = (cfg["host"], cfg["port"], cfg["database"])
+            if _MYSQL_SCHEMA_KEY != skey:
+                with _MYSQL_SCHEMA_LOCK:
+                    if _MYSQL_SCHEMA_KEY != skey:
+                        init_db()
         conn, poolable = _checkout_mysql_connection()
         if conn is not None:
             broken = False
@@ -287,6 +296,13 @@ def db_health_check() -> Dict[str, Any]:
     """Actively probe DB connectivity without leaking credentials or stack traces."""
     global DB_ENGINE
     try:
+        if not is_sqlite_fallback_allowed() and get_mysql_connection is _DEFAULT_GET_MYSQL:
+            cfg = _effective_mysql_params()
+            skey = (cfg["host"], cfg["port"], cfg["database"])
+            if _MYSQL_SCHEMA_KEY != skey:
+                with _MYSQL_SCHEMA_LOCK:
+                    if _MYSQL_SCHEMA_KEY != skey:
+                        init_db()
         with _db_cursor(commit=False) as (eng, cur):
             cur.execute("SELECT 1 AS ok")
             row = cur.fetchone()
@@ -297,17 +313,20 @@ def db_health_check() -> Dict[str, Any]:
                 "sqlite_fallback_allowed": is_sqlite_fallback_allowed(),
             }
     except Exception:
+        eng_name = "mysql" if not is_sqlite_fallback_allowed() else DB_ENGINE
         return {
             "ok": False,
-            "engine": DB_ENGINE,
+            "engine": eng_name,
             "sqlite_fallback_allowed": is_sqlite_fallback_allowed(),
         }
 
 
 def init_db() -> None:
     """Initialize schema in MySQL (mandatory in prod) or SQLite (explicit dev/test only)."""
-    global DB_ENGINE
+    global DB_ENGINE, _MYSQL_SCHEMA_KEY
     cfg = _effective_mysql_params()
+    if not is_sqlite_fallback_allowed():
+        DB_ENGINE = "mysql"
     mysql_conn = get_mysql_connection()
     if mysql_conn is not None:
         DB_ENGINE = "mysql"
@@ -574,6 +593,7 @@ def init_db() -> None:
                 """)
                 _migrate_schema(cursor, "mysql")
             mysql_conn.commit()
+            _MYSQL_SCHEMA_KEY = (cfg["host"], cfg["port"], cfg["database"])
             return
         except Exception as e:
             print("[DATABASE ERROR] MySQL schema initialization failed.")

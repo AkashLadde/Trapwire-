@@ -86,7 +86,7 @@ def test_mysql_health_auth_mfa_replay_recovery_and_rbac():
     rec_codes = res["recovery_codes"]
     provision_admin.provision_user("mysql_view", "mysqlview@example.test", "Amber!Viewer#77", role="Viewer")
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url="https://testserver")
     csrf0 = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', client.get("/company/login").text).group(1)
 
     r1 = client.post("/api/login", json={"username": "mysql_adm", "password": "Jade!MySQLAuth#88"}, headers={"X-CSRF-Token": csrf0})
@@ -99,7 +99,7 @@ def test_mysql_health_auth_mfa_replay_recovery_and_rbac():
     csrf2 = r2.json()["csrf_token"]
 
     # TOTP replay in same window MUST fail on MySQL
-    c2 = TestClient(main.app)
+    c2 = TestClient(main.app, base_url="https://testserver")
     c2_csrf0 = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', c2.get("/company/login").text).group(1)
     c2_r1 = c2.post("/api/login", json={"username": "mysql_adm", "password": "Jade!MySQLAuth#88"}, headers={"X-CSRF-Token": c2_csrf0})
     c2_r2 = c2.post("/api/login/mfa", json={"code": totp}, headers={"X-CSRF-Token": c2_r1.json()["csrf_token"]})
@@ -128,7 +128,7 @@ def test_mysql_health_auth_mfa_replay_recovery_and_rbac():
     assert len(database.db_get_audit_logs()) >= 3
 
     # RBAC check on Viewer
-    vc = TestClient(main.app)
+    vc = TestClient(main.app, base_url="https://testserver")
     vc_csrf = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', vc.get("/company/login").text).group(1)
     assert vc.post("/api/login", json={"username": "mysql_view", "password": "Amber!Viewer#77"}, headers={"X-CSRF-Token": vc_csrf}).status_code == 200
     assert vc.post("/api/orders", json={"customer_name": "Forbidden"}, headers={"X-CSRF-Token": vc_csrf}).status_code == 403

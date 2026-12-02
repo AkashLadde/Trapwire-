@@ -277,30 +277,36 @@ def _is_trusted_hardware_ingest(request: Request) -> bool:
 async def lifespan(app: FastAPI):
     """Validate secrets/config (fail-closed in prod), hydrate DB state & start hardware bridge."""
     security.validate_runtime_security()
-    database.init_db()
-    if security.is_lab_enabled():
+    db_ready = True
+    try:
+        database.init_db()
+    except database.DatabaseUnavailableError:
+        db_ready = False
+        print("[STARTUP DEGRADED] MySQL unreachable at startup; serving fail-closed 503 mode (SQLite fallback disabled).")
+    if db_ready and security.is_lab_enabled():
         lab.init_lab_db()
 
-    try:
-        alerts = database.db_get_alerts(limit=100)
-        if alerts:
-            state.ALERTS.clear()
-            state.ALERTS.extend(alerts)
-        hits = database.db_get_canary_hits(limit=50)
-        if hits:
-            state.CANARY_HITS.clear()
-            state.CANARY_HITS.extend(hits)
-        saved_reports = database.db_get_submitted_reports(limit=50)
-        if saved_reports:
-            state.SUBMITTED_REPORTS.clear()
-            state.SUBMITTED_REPORTS.extend(saved_reports)
-        latest_inc = database.db_get_latest_incident()
-        if latest_inc:
-            state.BREACH.clear()
-            state.BREACH.update(latest_inc)
-        dpb.load_from_db()
-    except Exception as e:
-        print(f"[STARTUP HYDRATION WARNING] {e}")
+    if db_ready:
+        try:
+            alerts = database.db_get_alerts(limit=100)
+            if alerts:
+                state.ALERTS.clear()
+                state.ALERTS.extend(alerts)
+            hits = database.db_get_canary_hits(limit=50)
+            if hits:
+                state.CANARY_HITS.clear()
+                state.CANARY_HITS.extend(hits)
+            saved_reports = database.db_get_submitted_reports(limit=50)
+            if saved_reports:
+                state.SUBMITTED_REPORTS.clear()
+                state.SUBMITTED_REPORTS.extend(saved_reports)
+            latest_inc = database.db_get_latest_incident()
+            if latest_inc:
+                state.BREACH.clear()
+                state.BREACH.update(latest_inc)
+            dpb.load_from_db()
+        except Exception as e:
+            print(f"[STARTUP HYDRATION WARNING] {e}")
 
     hardware.start(
         asyncio.get_running_loop(),

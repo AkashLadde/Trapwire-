@@ -208,10 +208,16 @@ jobs:
             -e TRAPWIRE_ENV=production -e TRAPWIRE_LAB_MODE=0 -e TRAPWIRE_HW=off \
             -e TRAPWIRE_SECRET=ci-container-signing-secret-0123456789abcdef \
             -e TRAPWIRE_HASH_SALT=ci-container-hash-salt-0123456789abcdef \
+            -e TRAPWIRE_AUDIT_HMAC_KEY=ci-container-audit-hmac-0123456789abcdef \
             -e MYSQL_HOST=127.0.0.1 -e MYSQL_USER=trapwire -e MYSQL_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci \
             -e TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18090 trapwire:ci-scan
-          sleep 3
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz)" = "503"
+          hz_code="000"
+          for i in $(seq 1 15); do
+            hz_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/healthz || echo "000")
+            if [ "$hz_code" != "000" ]; then break; fi
+            sleep 1
+          done
+          test "$hz_code" = "503"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/lab)" = "404"
           docker rm -f tw-ci-prod
 
@@ -226,6 +232,7 @@ jobs:
             -e TRAPWIRE_ENV=production -e TRAPWIRE_LAB_MODE=0 -e TRAPWIRE_HW=off \
             -e TRAPWIRE_SECRET=ci-container-signing-secret-0123456789abcdef \
             -e TRAPWIRE_HASH_SALT=ci-container-hash-salt-0123456789abcdef \
+            -e TRAPWIRE_AUDIT_HMAC_KEY=ci-container-audit-hmac-0123456789abcdef \
             -e MYSQL_HOST=tw-ci-mysql -e MYSQL_PORT=3306 -e MYSQL_USER=root -e MYSQL_PASSWORD=CiVault!88xQ_2026_M9 -e MYSQL_DATABASE=trapwire_ci \
             -e TRAPWIRE_ALLOWED_HOSTS=127.0.0.1:18091 trapwire:ci-scan
           for i in $(seq 1 15); do
