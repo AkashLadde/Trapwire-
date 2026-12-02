@@ -24,9 +24,15 @@ services:
         sync: false
       - key: TRAPWIRE_MFA_KEY
         sync: false
+      - key: TRAPWIRE_MFA_KEY_PREVIOUS
+        sync: false
       - key: TRAPWIRE_CORS_ORIGINS
         sync: false
+      - key: TRAPWIRE_ALLOWED_HOSTS
+        sync: false
       - key: TRAPWIRE_TRUSTED_PROXIES
+        sync: false
+      - key: TRAPWIRE_HW_INGEST_TOKEN
         sync: false
       - key: TRAPWIRE_BOOTSTRAP_TOKEN
         sync: false
@@ -42,3 +48,5 @@ services:
         sync: false
       - key: MYSQL_SSL_CA
         sync: false
+      - key: MYSQL_SSL_VERIFY_IDENTITY
+        value: "true"

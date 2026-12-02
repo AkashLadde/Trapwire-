@@ -186,7 +186,8 @@ def run_isolated_http_tests():
         database.init_db()
         lab.init_lab_db()
 
-        provision_admin.provision_user("hw_op", "hwop@example.test", "Cobalt!Siren#991", role="Administrator")
+        prov = provision_admin.provision_user("hw_op", "hwop@example.test", "Cobalt!Siren#991", role="Administrator", enable_mfa=True)
+        import pyotp
         tc = TestClient(main.app)
 
         # Unauthenticated hardware status MUST be rejected
@@ -196,8 +197,11 @@ def run_isolated_http_tests():
         m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', login_page.text)
         csrf = m.group(1) if m else ""
         r_log = tc.post("/api/login", json={"username": "hw_op", "password": "Cobalt!Siren#991"}, headers={"X-CSRF-Token": csrf})
-        assert r_log.status_code == 200
+        assert r_log.status_code == 200 and r_log.json().get("mfa_required") is True
         csrf = r_log.json()["csrf_token"]
+        r_mfa = tc.post("/api/login/mfa", json={"code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": csrf})
+        assert r_mfa.status_code == 200
+        csrf = r_mfa.json()["csrf_token"]
 
         # Start TestClient lifespan to launch dispatcher thread cleanly
         with tc:

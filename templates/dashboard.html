@@ -1025,6 +1025,26 @@
       </div>
     </div>
 
+    <!-- Hardware Device Credentials & Replay Protection -->
+    <div class="panel-card" style="margin-bottom:18px;">
+      <div class="panel-card-head">
+        <h2>Edge Hardware Device Credentials &amp; Revocation</h2>
+        <span class="table-count" id="secDevicesCount">0</span>
+      </div>
+      <form id="registerDeviceForm" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+        <input type="text" id="devIdInput" placeholder="Device ID (e.g. PI-HONEYPOT-01)" required style="min-width:170px;">
+        <input type="text" id="devNameInput" placeholder="Display Name" required style="flex:1;min-width:170px;">
+        <input type="text" id="devIpInput" placeholder="Allowed IP (optional)" style="min-width:140px;">
+        <button type="submit" class="btn btn-primary btn-sm">Issue Device Credential</button>
+      </form>
+      <div class="table-scroll" style="max-height:200px;overflow-y:auto;">
+        <table class="data-table">
+          <thead><tr><th>Device ID</th><th>Name</th><th>Token Prefix</th><th>Allowed IP</th><th>Status</th><th style="text-align:right;">Actions</th></tr></thead>
+          <tbody id="secDevicesBody"><tr><td colspan="6" class="muted" style="text-align:center;">No registered edge hardware devices.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Audit Trail & Rate-Limit Monitor -->
     <div class="proj-grid" style="margin-bottom:18px;">
       <div class="panel-card">

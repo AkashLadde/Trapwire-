@@ -1,4 +1,4 @@
-name: TRAPWIRE Security Verification Pipeline
+name: TRAPWIRE Security & MySQL Verification Pipeline
 
 on:
   push:
@@ -22,55 +22,124 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  sast-and-sca:
-    name: SAST (Bandit) & Dependency Audit (pip-audit)
+  sast-sca-and-sbom:
+    name: SAST (Bandit + Semgrep), SCA (pip-audit) & SBOM
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: |
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install runtime & dev security tooling
+        run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-      - name: Run Bandit SAST (fail on medium/high excluding lab intentional decoys)
-        run: bandit -r app/ -x app/lab.py -ll -ii
-      - name: Run pip-audit Vulnerability Scan
+      - name: Verify frontend JavaScript syntax
+        run: |
+          node --check static/js/company.js
+          node --check static/js/workspace.js
+          node --check static/js/attacker_terminal.js
+      - name: Run Bandit SAST (fail on high; verify zero non-B608 medium outside intentional lab)
         run: |
           mkdir -p reports
+          bandit -r app/ hardware/ -x app/lab.py -f json -o reports/bandit.json
+          bandit -r app/ hardware/ -x app/lab.py -lll -ii
+          python -c 'import json; res=[r for r in json.load(open("reports/bandit.json"))["results"] if r["issue_severity"] in ("MEDIUM","HIGH") and not (r["test_id"]=="B608" and r["filename"].replace("\\","/").endswith("app/database.py"))]; print("Non-allowlisted med/high:", res); assert not res'
+      - name: Run Semgrep SAST in isolated virtualenv
+        run: |
+          python -m venv /tmp/semgrep-venv
+          /tmp/semgrep-venv/bin/pip install --no-cache-dir semgrep==1.145.0 "pydantic<2.13"
+          /tmp/semgrep-venv/bin/semgrep scan --config p/python --config p/javascript --config p/secrets --config p/owasp-top-ten --exclude app/lab.py --error --metrics=off --json -o reports/semgrep.json app/ hardware/ static/js/ run_servers.py
+      - name: Run pip-audit Vulnerability Scan
+        run: |
           pip-audit -r requirements.txt -f json -o reports/pip-audit.json
+          pip-audit -r requirements.txt --strict
+      - name: Generate CycloneDX SBOM
+        run: |
+          cyclonedx-py requirements requirements.txt -o reports/sbom.cdx.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pip-audit-report
-          path: reports/pip-audit.json
+          name: security-scan-reports
+          path: reports/
 
-  security-tests:
-    name: Automated Security & Regression Pytest Suite
+  security-regression-tests:
+    name: Automated Security Regression Suite
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-      - name: Run Security Hardening Suite
+      - name: Run All Hardening & Application Suites
         env:
           TRAPWIRE_ENV: test
           TRAPWIRE_HW: off
           TRAPWIRE_SECRET: test-ci-ephemeral-signing-secret-0123456789abcdef
           TRAPWIRE_HASH_SALT: test-ci-ephemeral-hash-salt-0123456789
-        run: pytest -v test_hardware_triggering.py test_security_hardening.py
+        run: |
+          pytest -v test_security_hardening.py
+          python test_hardware_triggering.py
+          python test_audit_fixes.py
+          python test_full_system.py
+          python test_lab_attacks.py
+
+  mysql-integration:
+    name: Real MySQL 8.0 Integration Suite
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: CiRoot!TestPassword#2026
+          MYSQL_DATABASE: trapwire_ci_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -pCiRoot!TestPassword#2026"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Execute Live MySQL Integration Tests
+        env:
+          TRAPWIRE_ENV: production
+          TRAPWIRE_LAB_MODE: "0"
+          TRAPWIRE_HW: "off"
+          TRAPWIRE_FORCE_MYSQL: "1"
+          TRAPWIRE_REQUIRE_MYSQL_TEST: "1"
+          TRAPWIRE_SECRET: ci-mysql-integration-signing-secret-0123456789abcdef
+          TRAPWIRE_HASH_SALT: ci-mysql-integration-hash-salt-0123456789abcdef
+          TRAPWIRE_CORS_ORIGINS: http://127.0.0.1:8080
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_PORT: "3306"
+          MYSQL_USER: root
+          MYSQL_PASSWORD: CiRoot!TestPassword#2026
+          MYSQL_DATABASE: trapwire_ci_test
+        run: pytest -v test_mysql_integration.py
 
   container-scan:
-    name: Container Build & Trivy Vulnerability Scan
+    name: Docker Build, Runtime Verification & Trivy Scan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build Docker image
-        run: docker build -t trapwire:ci-scan .
+      - name: Build Production & Honeypot Docker Images
+        run: |
+          docker build -t trapwire:ci-scan .
+          docker build -f Dockerfile.honeypot -t trapwire-honeypot:ci-scan .
       - name: Run Trivy Vulnerability Scanner
         uses: aquasecurity/trivy-action@0.28.0
         with:

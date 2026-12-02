@@ -222,7 +222,8 @@
       const res = await secFetch("/api/export");
       if (!res.ok) {
         const j = await res.json().catch(() => ({}));
-        showToast(j.detail || "Export blocked by permissions.");
+        showToast(j.detail || "Export blocked — step-up re-authentication or permission required.");
+        if (res.status === 403) openModalById("reauthModal");
         return;
       }
       const payload = await res.json();
@@ -1091,7 +1092,16 @@
     if (res.ok && d.ok) {
       document.getElementById("mfaQrBox")?.classList.remove("hidden");
       const wrap = document.getElementById("mfaQrSvgWrap");
-      if (wrap) wrap.innerHTML = d.qr_svg || "";
+      if (wrap) {
+        wrap.textContent = "";
+        try {
+          const doc = new DOMParser().parseFromString(String(d.qr_svg || ""), "image/svg+xml");
+          const svgEl = doc.documentElement;
+          if (svgEl && svgEl.nodeName.toLowerCase() === "svg") {
+            wrap.appendChild(document.importNode(svgEl, true));
+          }
+        } catch (e) {}
+      }
       document.getElementById("mfaSecretText").textContent = d.secret || "";
       msg.textContent = "Scan QR with your authenticator app and enter a 6-digit code to activate MFA.";
       msg.className = "msg";
@@ -1158,11 +1168,16 @@
     const cfgEl = document.getElementById("secConfigSummary");
     if (cfgEl) {
       cfgEl.textContent = "";
+      const dbh = d.db_health || {};
+      const ach = d.audit_chain || {};
       [
-        `Session Secret Strong: ${cfg.secret_configured ? "YES" : "EPHEMERAL NON-PROD"}`,
-        `Hash Salt Configured: ${cfg.hash_salt_configured ? "YES" : "EPHEMERAL NON-PROD"}`,
-        `Secure Cookie Flag: ${cfg.cookie_secure ? "ENABLED" : "HTTP DEV"}`,
-        `Honeypot Lab Mode: ${iso.lab_enabled ? "ENABLED (Isolated " + iso.lab_db_path + ")" : "DISABLED IN PRODUCTION"}`,
+        `Session Secret: ${cfg.secret_configured ? "VERIFIED" : "NOT CONFIGURED (EPHEMERAL DEV)"}`,
+        `Hash Salt: ${cfg.hash_salt_configured ? "VERIFIED" : "NOT CONFIGURED (EPHEMERAL DEV)"}`,
+        `MySQL DB Connectivity: ${dbh.engine === "mysql" && dbh.ok ? "VERIFIED (MySQL)" : (dbh.ok ? "NON-PROD SQLITE (" + dbh.engine + ")" : "FAILED / UNAVAILABLE")}`,
+        `SQLite Prod Fallback Blocked: ${!cfg.sqlite_fallback_allowed ? "VERIFIED (PRODUCTION)" : "PENDING PRODUCTION MODE"}`,
+        `Audit Log Hash Chain: ${ach.ok ? "VERIFIED (" + (ach.checked || 0) + " entries)" : "UNVERIFIED / BROKEN (" + ((ach.broken_ids || []).length) + " discrepancies)"}`,
+        `Dependency SCA Scan: ${dep.state || "PENDING_VERIFICATION"}`,
+        `Honeypot Lab Mode: ${iso.lab_enabled ? "ENABLED (NON-PROD ISOLATED)" : "DISABLED IN PRODUCTION"}`,
         `Architecture Note: ${iso.render_isolation_note || ""}`,
       ].forEach((line) => {
         const p = document.createElement("div");
@@ -1172,7 +1187,50 @@
     }
 
     const depEl = document.getElementById("secDepScanSummary");
-    if (depEl) depEl.textContent = dep.status_text || "Run `pip-audit` via CI.";
+    if (depEl) depEl.textContent = dep.status_text || "Pending verification: run pip-audit / bandit via CI.";
+
+    const devBody = document.getElementById("secDevicesBody");
+    const devs = d.hardware_devices || [];
+    if (document.getElementById("secDevicesCount")) document.getElementById("secDevicesCount").textContent = String(devs.length);
+    if (devBody) {
+      devBody.textContent = "";
+      devs.forEach((dv) => {
+        const tr = document.createElement("tr");
+        [dv.device_id, dv.device_name, (dv.token_prefix || "—") + "…", dv.allowed_ip || "Any", dv.status].forEach((v) => {
+          const td = document.createElement("td");
+          td.textContent = String(v || "—");
+          tr.appendChild(td);
+        });
+        const tdAct = document.createElement("td");
+        tdAct.style.textAlign = "right";
+        if (dv.status === "ACTIVE") {
+          const rotBtn = document.createElement("button");
+          rotBtn.className = "btn btn-outline btn-sm";
+          rotBtn.textContent = "Rotate";
+          rotBtn.style.marginRight = "6px";
+          rotBtn.addEventListener("click", async () => {
+            const rr = await secFetch(`/api/hardware/devices/${encodeURIComponent(dv.device_id)}/rotate`, { method: "POST" });
+            const rj = await rr.json().catch(() => ({}));
+            if (rr.ok && rj.device) {
+              showToast(`Rotated key (prefix ${rj.device.token_prefix}). Check secure channel / API response once.`);
+              loadSecurityAdminOverview();
+            } else { showToast(rj.detail || "Re-auth required."); if (rr.status === 403) openModalById("reauthModal"); }
+          });
+          const revBtn = document.createElement("button");
+          revBtn.className = "btn btn-dark btn-sm";
+          revBtn.textContent = "Revoke";
+          revBtn.addEventListener("click", async () => {
+            const rr = await secFetch(`/api/hardware/devices/${encodeURIComponent(dv.device_id)}/revoke`, { method: "POST" });
+            const rj = await rr.json().catch(() => ({}));
+            if (rr.ok) { showToast("Device credential revoked."); loadSecurityAdminOverview(); }
+            else { showToast(rj.detail || "Re-auth required."); if (rr.status === 403) openModalById("reauthModal"); }
+          });
+          tdAct.append(rotBtn, revBtn);
+        }
+        tr.appendChild(tdAct);
+        devBody.appendChild(tr);
+      });
+    }
 
     const settings = d.settings || {};
     if (document.getElementById("retLogDays")) document.getElementById("retLogDays").value = settings.retention_log_days || "180";
@@ -1325,6 +1383,28 @@
     });
   });
 
+  document.getElementById("registerDeviceForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const res = await secFetch("/api/hardware/devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        device_id: document.getElementById("devIdInput").value.trim(),
+        device_name: document.getElementById("devNameInput").value.trim(),
+        allowed_ip: document.getElementById("devIpInput").value.trim(),
+      }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.ok) {
+      e.target.reset();
+      showToast(`Device '${d.device.device_id}' registered (prefix ${d.device.token_prefix}).`);
+      loadSecurityAdminOverview();
+    } else {
+      showToast(d.detail || "Re-authentication / hardware:manage required.");
+      if (res.status === 403) openModalById("reauthModal");
+    }
+  });
+
   document.getElementById("createCanaryForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const res = await secFetch("/api/canary-tokens", {
@@ -1340,7 +1420,10 @@
       e.target.reset();
       showToast("CSPRNG canary token minted.");
       loadSecurityAdminOverview();
-    } else showToast(d.detail || "Unable to create canary token.");
+    } else {
+      showToast(d.detail || "Unable to create canary token.");
+      if (res.status === 403) openModalById("reauthModal");
+    }
   });
 
   async function loadPrivacyRequests() {

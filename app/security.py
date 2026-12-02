@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+from html import escape as html_escape
 import ipaddress
 import os
 import re
@@ -24,13 +25,13 @@ import secrets
 import socket
 import time
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
-from xml.sax.saxutils import escape as xml_escape
+from urllib.parse import urljoin, urlparse
 
 import bcrypt
 import pyotp
 import qrcode
 import qrcode.image.svg
+import requests
 from cryptography.fernet import Fernet, InvalidToken
 
 
@@ -140,9 +141,26 @@ def validate_runtime_security(strict: Optional[bool] = None) -> dict[str, Any]:
             "TRAPWIRE_LAB_MODE is enabled in production environment; honeypot/lab shares runtime unless separately deployed."
         )
 
-    mysql_host = os.getenv("MYSQL_HOST", "").strip().lower()
+    mysql_host = os.getenv("MYSQL_HOST", "").strip()
+    mysql_user = os.getenv("MYSQL_USER", "").strip()
+    mysql_pass = os.getenv("MYSQL_PASSWORD", "")
+    mysql_db = os.getenv("MYSQL_DATABASE", "").strip()
     mysql_ssl = os.getenv("MYSQL_SSL_CA", "").strip() or os.getenv("MYSQL_SSL", "").strip()
-    if is_production() and mysql_host not in ("", "localhost", "127.0.0.1") and not mysql_ssl:
+
+    if enforce:
+        if not mysql_host or not mysql_user or not mysql_pass or not mysql_db:
+            issues.append(
+                "MYSQL_HOST, MYSQL_USER, MYSQL_PASSWORD, and MYSQL_DATABASE are required in production (SQLite fallback is forbidden)."
+            )
+        else:
+            try:
+                validate_sql_identifier(mysql_db)
+            except ValueError:
+                issues.append("MYSQL_DATABASE contains invalid characters.")
+            if mysql_pass.lower() in COMMON_WEAK_PASSWORDS or _looks_weak_secret(mysql_pass):
+                issues.append("MYSQL_PASSWORD uses a prohibited weak/default credential.")
+
+    if is_production() and mysql_host.lower() not in ("", "localhost", "127.0.0.1") and not mysql_ssl:
         warnings.append("Remote MySQL host configured without MYSQL_SSL_CA/MYSQL_SSL TLS verification.")
 
     if enforce and issues:
@@ -151,15 +169,56 @@ def validate_runtime_security(strict: Optional[bool] = None) -> dict[str, Any]:
     return {
         "env_mode": get_env_mode(),
         "production": is_production(),
+        "sqlite_fallback_allowed": not is_production(),
         "lab_enabled": is_lab_enabled(),
         "secret_configured": bool(secret and len(secret) >= 32 and not _looks_weak_secret(secret)),
         "hash_salt_configured": bool(hash_salt and len(hash_salt) >= 24 and not _looks_weak_secret(hash_salt)),
         "mfa_key_dedicated": bool(os.getenv("TRAPWIRE_MFA_KEY", "").strip()),
+        "mysql_configured": bool(mysql_host and mysql_user and mysql_pass and mysql_db),
+        "mysql_tls_configured": bool(mysql_ssl),
         "cookie_secure": is_production() or os.getenv("TRAPWIRE_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
         "cors_origins_configured": bool(cors_raw),
+        "allowed_hosts_configured": bool(os.getenv("TRAPWIRE_ALLOWED_HOSTS", "").strip()),
         "issues": issues,
         "warnings": warnings,
     }
+
+
+HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
+
+
+def get_allowed_hosts() -> list[str]:
+    """Return configured Host header allowlist (explicit env config or Render hostname; never dev CORS defaults)."""
+    hosts: list[str] = []
+    raw = os.getenv("TRAPWIRE_ALLOWED_HOSTS", "").strip()
+    if raw:
+        hosts.extend(h.strip().lower() for h in raw.split(",") if h.strip() and h.strip() != "*")
+    render_host = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
+    if render_host and render_host not in hosts:
+        hosts.append(render_host)
+    explicit_cors = os.getenv("TRAPWIRE_CORS_ORIGINS", "").strip()
+    if explicit_cors:
+        for origin in explicit_cors.split(","):
+            origin = origin.strip()
+            if not origin or origin == "*":
+                continue
+            netloc = urlparse(origin).netloc.strip().lower()
+            if netloc and netloc not in hosts:
+                hosts.append(netloc)
+    return hosts
+
+
+def is_valid_host_header(host_header: str) -> bool:
+    """Prevent Host header injection / password-reset poisoning."""
+    clean = (host_header or "").strip().lower()
+    if not clean or not HOST_HEADER_RE.fullmatch(clean):
+        return False
+    allowed = get_allowed_hosts()
+    if allowed:
+        hostname_only = clean.split(":", 1)[0] if not clean.startswith("[") else clean
+        allowed_names = {h.split(":", 1)[0] if not h.startswith("[") else h for h in allowed}
+        return clean in allowed or hostname_only in allowed_names
+    return True
 
 
 def get_session_signing_secret() -> str:
@@ -264,14 +323,31 @@ def verify_password(password: str, password_hash: Optional[str]) -> bool:
 # Encryption at Rest & PyOTP MFA + Recovery Codes
 # ---------------------------------------------------------------------------
 
+def _derive_fernet(raw_key: str) -> Fernet:
+    digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
 def _get_fernet() -> Fernet:
     explicit = os.getenv("TRAPWIRE_MFA_KEY", "").strip()
     if explicit:
-        digest = hashlib.sha256(explicit.encode("utf-8")).digest()
-        return Fernet(base64.urlsafe_b64encode(digest))
+        return _derive_fernet(explicit)
     base_secret = get_session_signing_secret()
-    digest = hashlib.sha256(f"trapwire-mfa-at-rest:{base_secret}".encode("utf-8")).digest()
-    return Fernet(base64.urlsafe_b64encode(digest))
+    return _derive_fernet(f"trapwire-mfa-at-rest:{base_secret}")
+
+
+def _get_fernet_candidates() -> list[Fernet]:
+    keys: list[Fernet] = [_get_fernet()]
+    prev_raw = os.getenv("TRAPWIRE_MFA_KEY_PREVIOUS", "").strip()
+    if prev_raw:
+        for k in prev_raw.split(","):
+            ks = k.strip()
+            if ks:
+                keys.append(_derive_fernet(ks))
+    base_secret = os.getenv("TRAPWIRE_SECRET", "").strip()
+    if base_secret and os.getenv("TRAPWIRE_MFA_KEY", "").strip():
+        keys.append(_derive_fernet(f"trapwire-mfa-at-rest:{base_secret}"))
+    return keys
 
 
 def encrypt_secret(plaintext: str) -> str:
@@ -281,10 +357,21 @@ def encrypt_secret(plaintext: str) -> str:
 def decrypt_secret(ciphertext: str) -> Optional[str]:
     if not ciphertext:
         return None
-    try:
-        return _get_fernet().decrypt(ciphertext.encode("utf-8")).decode("utf-8")
-    except (InvalidToken, Exception):
+    token_bytes = ciphertext.encode("utf-8")
+    for f in _get_fernet_candidates():
+        try:
+            return f.decrypt(token_bytes).decode("utf-8")
+        except (InvalidToken, Exception):
+            continue
+    return None
+
+
+def rotate_secret_ciphertext(ciphertext: str) -> Optional[str]:
+    """Decrypt with active or previous MFA key and re-encrypt under current primary key."""
+    plain = decrypt_secret(ciphertext)
+    if not plain:
         return None
+    return encrypt_secret(plain)
 
 
 def generate_totp_secret() -> str:
@@ -390,7 +477,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "projects:read", "projects:write", "projects:delete",
         "reports:read", "reports:create", "reports:authorize_submit",
         "dpb:read", "dpb:download",
-        "hardware:read", "hardware:control", "hardware:ingest",
+        "hardware:read", "hardware:control", "hardware:ingest", "hardware:manage",
         "canary:manage",
         "security:read", "security:sessions", "security:audit", "security:config",
         "privacy:read", "privacy:write", "privacy:approve_erasure",
@@ -404,7 +491,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "projects:read",
         "reports:read", "reports:create", "reports:authorize_submit",
         "dpb:read", "dpb:download",
-        "hardware:read", "hardware:control",
+        "hardware:read", "hardware:control", "hardware:manage",
         "canary:manage",
         "security:read", "security:sessions", "security:audit",
         "privacy:read", "privacy:write", "privacy:approve_erasure",
@@ -507,6 +594,14 @@ def is_public_routable_ip(ip_str: str) -> bool:
         addr = ipaddress.ip_address((ip_str or "").strip())
     except ValueError:
         return False
+    # Unwrap IPv6-mapped IPv4 (::ffff:127.0.0.1) and 6to4/Teredo transition addresses
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return is_public_routable_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None and not is_public_routable_ip(str(addr.sixtofour)):
+            return False
+        if addr.teredo is not None:
+            return False
     return bool(
         addr.is_global
         and not addr.is_private
@@ -518,17 +613,32 @@ def is_public_routable_ip(ip_str: str) -> bool:
     )
 
 
+def _is_obfuscated_ip_literal(host: str) -> bool:
+    """Reject decimal integers, hex (0x7f000001), or octal dotted quads (0177.0.0.1)."""
+    if re.fullmatch(r"\d+", host) or host.startswith("0x") or re.fullmatch(r"0x[0-9a-f.]+", host):
+        return True
+    parts = host.split(".")
+    if len(parts) in (2, 3, 4) and all(re.fullmatch(r"(?:0[0-7]+|0x[0-9a-f]+|\d+)", p) for p in parts):
+        if any(len(p) > 1 and p.startswith("0") for p in parts):
+            return True
+        if len(parts) < 4:
+            return True
+    return False
+
+
 def validate_outbound_url(url: str, allowed_hosts: Optional[Iterable[str]] = None) -> tuple[bool, str]:
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("https", "http"):
         return False, "Unsupported URL scheme."
     if parsed.username or parsed.password:
         return False, "Embedded credentials are forbidden in URLs."
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return False, "Missing hostname."
-    if host in ("localhost", "ip6-localhost", "metadata.google.internal"):
+    if host in ("localhost", "ip6-localhost", "metadata.google.internal") or host.endswith(".internal") or host.endswith(".local"):
         return False, "Internal/metadata hostname forbidden."
+    if _is_obfuscated_ip_literal(host):
+        return False, "Alternative integer/octal/hex IP representation forbidden."
 
     if allowed_hosts is not None:
         allowed_set = {h.lower() for h in allowed_hosts}
@@ -540,7 +650,6 @@ def validate_outbound_url(url: str, allowed_hosts: Optional[Iterable[str]] = Non
         if not is_public_routable_ip(str(ip_obj)):
             return False, "Non-public IP address forbidden."
     except ValueError:
-        # Resolve DNS and check every returned IP
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         except socket.gaierror:
@@ -554,6 +663,56 @@ def validate_outbound_url(url: str, allowed_hosts: Optional[Iterable[str]] = Non
     return True, "ok"
 
 
+def safe_http_get(
+    url: str,
+    allowed_hosts: Optional[Iterable[str]] = None,
+    timeout: tuple[float, float] = (2.0, 3.0),
+    max_bytes: int = 131072,
+    max_redirects: int = 2,
+) -> requests.Response:
+    """Execute outbound HTTP GET with SSRF checks on every hop, peer-IP check, timeouts & size cap."""
+    current = (url or "").strip()
+    sess = requests.Session()
+    sess.trust_env = False
+    for hop in range(max_redirects + 1):
+        ok, reason = validate_outbound_url(current, allowed_hosts=allowed_hosts)
+        if not ok:
+            raise ValueError(f"Blocked outbound URL ({reason})")
+        resp = sess.get(current, timeout=timeout, allow_redirects=False, stream=True, verify=True)
+        try:
+            sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
+            if sock is not None:
+                peer_ip = sock.getpeername()[0]
+                if not is_public_routable_ip(peer_ip):
+                    raise ValueError(f"DNS rebinding / non-public peer IP blocked: {peer_ip}")
+        except ValueError:
+            resp.close()
+            raise
+        except Exception:
+            pass
+        if resp.is_redirect or resp.is_permanent_redirect:
+            loc = resp.headers.get("location")
+            resp.close()
+            if not loc or hop >= max_redirects:
+                raise ValueError("Redirect disallowed or limit exceeded.")
+            current = urljoin(current, loc)
+            continue
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            for chunk in resp.iter_content(chunk_size=8192):
+                if chunk:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("Outbound response exceeded maximum allowed size.")
+                    chunks.append(chunk)
+        finally:
+            resp.close()
+        resp._content = b"".join(chunks)
+        return resp
+    raise ValueError("Maximum redirects exceeded.")
+
+
 # ---------------------------------------------------------------------------
 # Output Escaping, Filename Validation, SQL Identifiers & CSV Protection
 # ---------------------------------------------------------------------------
@@ -562,12 +721,13 @@ def pdf_escape(value: Any, max_len: int = 500) -> str:
     """Escape XML/HTML entities & strip control chars before passing into ReportLab Paragraph."""
     text = str(value if value is not None else "")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
-    return xml_escape(text[:max_len], {'"': "&quot;", "'": "&#x27;"})
+    return html_escape(text[:max_len], quote=True)
 
 
 def sanitize_csv_cell(value: Any) -> str:
     s = str(value if value is not None else "")
-    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+    stripped = s.lstrip(" \t\r\n")
+    if s and (s[0] in ("=", "+", "-", "@", "\t", "\r", "\n") or stripped.startswith(("=", "+", "-", "@"))):
         return "'" + s
     return s
 

@@ -1,12 +1,17 @@
 """
-TRAPWIRE — MySQL Database Engine with Automatic SQLite Fallback
-Provides relational persistence for Orders, Security Alerts, Incidents,
-Canary Telemetry, DPDP Reports, Team Users, Projects, and Audit Logs.
+TRAPWIRE — Database Persistence Engine (MySQL Primary, Non-Prod SQLite Fallback Only)
+====================================================================================
+Production environments MUST connect to an explicitly configured MySQL instance
+and fail closed (DatabaseUnavailableError) rather than falling back to local SQLite.
+SQLite is strictly limited to explicit development and test modes.
 """
 
+import hashlib
 import json
 import os
+import queue
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -21,6 +26,10 @@ try:
     HAVE_PYMYSQL = True
 except ImportError:
     HAVE_PYMYSQL = False
+
+
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when the required database engine is misconfigured or unreachable."""
 
 
 def _load_dotenv() -> None:
@@ -53,29 +62,82 @@ MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "trapwire_db")
 DB_PATH = str(Path(__file__).resolve().parent.parent / "trapwire.db")
 DB_ENGINE = "uninitialized"  # "mysql" | "sqlite"
 
+_MYSQL_POOL: queue.Queue = queue.Queue(maxsize=12)
+_POOL_LOCK = threading.Lock()
+_POOL_KEY: Optional[tuple] = None
+_AUDIT_LOCK = threading.Lock()
+
+
+def is_sqlite_fallback_allowed() -> bool:
+    """Forbid local SQLite fallback in production unless running explicit dev/test."""
+    if security.is_production():
+        return False
+    return os.getenv("TRAPWIRE_FORCE_MYSQL", "0") != "1"
+
+
+def _effective_mysql_params() -> dict[str, Any]:
+    host = (os.getenv("MYSQL_HOST") or MYSQL_HOST or "").strip()
+    port_raw = (os.getenv("MYSQL_PORT") or str(MYSQL_PORT or 3306)).strip()
+    user = (os.getenv("MYSQL_USER") or MYSQL_USER or "").strip()
+    password = os.getenv("MYSQL_PASSWORD") if "MYSQL_PASSWORD" in os.environ else MYSQL_PASSWORD
+    database = (os.getenv("MYSQL_DATABASE") or MYSQL_DATABASE or "").strip()
+    return {
+        "host": host,
+        "port": int(port_raw),
+        "user": user,
+        "password": password,
+        "database": database,
+        "ssl_ca": os.getenv("MYSQL_SSL_CA", "").strip(),
+        "ssl_flag": os.getenv("MYSQL_SSL", "").strip().lower(),
+        "verify_identity": os.getenv("MYSQL_SSL_VERIFY_IDENTITY", "true").strip().lower() not in ("0", "false", "no"),
+    }
+
+
+def _drain_mysql_pool() -> None:
+    while True:
+        try:
+            conn, _ts = _MYSQL_POOL.get_nowait()
+            try:
+                conn.close()
+            except Exception:
+                pass
+        except queue.Empty:
+            break
+
 
 def get_mysql_connection():
-    """Return a PyMySQL DictCursor connection to trapwire_db, or None if unreachable."""
+    """Return a PyMySQL DictCursor connection with timeouts & optional TLS verification, or None if unreachable."""
     if not HAVE_PYMYSQL:
+        return None
+    cfg = _effective_mysql_params()
+    if not cfg["host"] or not cfg["user"] or not cfg["database"]:
+        return None
+    if security.is_production() and not cfg["password"]:
         return None
     conn = None
     try:
-        safe_db = security.validate_sql_identifier(MYSQL_DATABASE)
+        safe_db = security.validate_sql_identifier(cfg["database"])
         connect_kwargs: Dict[str, Any] = {
-            "host": MYSQL_HOST,
-            "port": MYSQL_PORT,
-            "user": MYSQL_USER,
-            "password": MYSQL_PASSWORD,
+            "host": cfg["host"],
+            "port": cfg["port"],
+            "user": cfg["user"],
+            "password": cfg["password"],
             "charset": "utf8mb4",
             "cursorclass": pymysql.cursors.DictCursor,
-            "connect_timeout": 2,
+            "connect_timeout": 3,
+            "read_timeout": 5,
+            "write_timeout": 5,
+            "autocommit": False,
         }
-        ssl_ca = os.getenv("MYSQL_SSL_CA", "").strip()
-        ssl_flag = os.getenv("MYSQL_SSL", "").strip().lower()
-        if ssl_ca and os.path.isfile(ssl_ca):
-            connect_kwargs["ssl"] = {"ca": ssl_ca}
-        elif ssl_flag in ("1", "true", "yes", "required"):
-            connect_kwargs["ssl"] = {"check_hostname": True}
+        if cfg["ssl_ca"]:
+            if not os.path.isfile(cfg["ssl_ca"]):
+                raise DatabaseUnavailableError("Configured MYSQL_SSL_CA certificate file does not exist.")
+            connect_kwargs["ssl_ca"] = cfg["ssl_ca"]
+            connect_kwargs["ssl_verify_cert"] = True
+            connect_kwargs["ssl_verify_identity"] = cfg["verify_identity"]
+        elif cfg["ssl_flag"] in ("1", "true", "yes", "required"):
+            connect_kwargs["ssl_verify_cert"] = True
+            connect_kwargs["ssl_verify_identity"] = cfg["verify_identity"]
 
         conn = pymysql.connect(**connect_kwargs)
         with conn.cursor() as cursor:
@@ -85,6 +147,13 @@ def get_mysql_connection():
             )
         conn.select_db(safe_db)
         return conn
+    except DatabaseUnavailableError:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        raise
     except Exception:
         if conn is not None:
             try:
@@ -94,46 +163,154 @@ def get_mysql_connection():
         return None
 
 
+_DEFAULT_GET_MYSQL = get_mysql_connection
+
+
+def _checkout_mysql_connection():
+    global _POOL_KEY
+    if get_mysql_connection is not _DEFAULT_GET_MYSQL:
+        return get_mysql_connection(), False
+    cfg = _effective_mysql_params()
+    key = (cfg["host"], cfg["port"], cfg["user"], cfg["database"], cfg["ssl_ca"], cfg["ssl_flag"])
+    with _POOL_LOCK:
+        if _POOL_KEY != key:
+            _drain_mysql_pool()
+            _POOL_KEY = key
+    now = time.time()
+    while True:
+        try:
+            conn, created_at = _MYSQL_POOL.get_nowait()
+        except queue.Empty:
+            break
+        if now - created_at > 300:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            continue
+        try:
+            conn.ping(reconnect=False)
+            return conn, True
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return get_mysql_connection(), True
+
+
+def _return_mysql_connection(conn, poolable: bool, broken: bool = False) -> None:
+    if conn is None:
+        return
+    if not poolable or broken:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    try:
+        conn.rollback()
+        _MYSQL_POOL.put_nowait((conn, time.time()))
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def get_sqlite_connection() -> sqlite3.Connection:
-    """Return a short-lived SQLite connection with Row factory."""
+    """Return a short-lived SQLite connection ONLY in non-production dev/test mode."""
+    if not is_sqlite_fallback_allowed():
+        raise DatabaseUnavailableError(
+            "SQLite fallback is disabled in production; MySQL connectivity is required."
+        )
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+    except Exception:
+        pass
     return conn
 
 
 @contextmanager
-def _db_cursor(commit: bool = False):
-    """Yield (engine, cursor) using MySQL when active/reachable, else SQLite, always closing."""
+def _db_cursor(commit: bool = False, immediate: bool = False):
+    """Yield (engine, cursor) cleanly. Production fails closed rather than falling back to SQLite."""
     global DB_ENGINE
-    if DB_ENGINE == "mysql":
-        conn = get_mysql_connection()
+    if DB_ENGINE == "mysql" or not is_sqlite_fallback_allowed():
+        conn, poolable = _checkout_mysql_connection()
         if conn is not None:
+            broken = False
             try:
                 with conn.cursor() as cur:
                     yield "mysql", cur
                 if commit:
                     conn.commit()
+                else:
+                    conn.rollback()
                 return
+            except Exception:
+                broken = True
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
             finally:
-                conn.close()
+                _return_mysql_connection(conn, poolable, broken=broken)
+        if not is_sqlite_fallback_allowed():
+            raise DatabaseUnavailableError(
+                "Primary MySQL database unavailable; failing closed in production mode."
+            )
 
     conn = get_sqlite_connection()
     try:
+        if immediate and commit:
+            conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         yield "sqlite", cur
         if commit:
             conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
 
 
-def init_db() -> None:
-    """Initialize tables in MySQL if reachable, else fall back to SQLite."""
+def db_health_check() -> Dict[str, Any]:
+    """Actively probe DB connectivity without leaking credentials or stack traces."""
     global DB_ENGINE
+    try:
+        with _db_cursor(commit=False) as (eng, cur):
+            cur.execute("SELECT 1 AS ok")
+            row = cur.fetchone()
+            ok = bool(row and row["ok"] == 1)
+            return {
+                "ok": ok,
+                "engine": eng,
+                "sqlite_fallback_allowed": is_sqlite_fallback_allowed(),
+            }
+    except Exception:
+        return {
+            "ok": False,
+            "engine": DB_ENGINE,
+            "sqlite_fallback_allowed": is_sqlite_fallback_allowed(),
+        }
+
+
+def init_db() -> None:
+    """Initialize schema in MySQL (mandatory in prod) or SQLite (explicit dev/test only)."""
+    global DB_ENGINE
+    cfg = _effective_mysql_params()
     mysql_conn = get_mysql_connection()
     if mysql_conn is not None:
         DB_ENGINE = "mysql"
-        print(f"[DATABASE] Connected to MySQL Server at {MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DATABASE}")
+        print(f"[DATABASE] Connected cleanly to MySQL engine (database={cfg['database']}).")
         try:
             with mysql_conn.cursor() as cursor:
                 cursor.execute("""
@@ -233,6 +410,7 @@ def init_db() -> None:
                     `last_login_at` DOUBLE,
                     `password_changed_at` DOUBLE,
                     `must_rotate_password` TINYINT(1) DEFAULT 0,
+                    `last_totp_step` BIGINT DEFAULT 0,
                     `created_by` VARCHAR(128),
                     `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -275,7 +453,9 @@ def init_db() -> None:
                     `last_seen_at` DOUBLE NOT NULL,
                     `expires_at` DOUBLE NOT NULL,
                     `revoked_at` DOUBLE DEFAULT NULL,
-                    `revoked_reason` VARCHAR(128)
+                    `revoked_reason` VARCHAR(128),
+                    INDEX `idx_sessions_user` (`user_id`, `revoked_at`, `expires_at`),
+                    CONSTRAINT `fk_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
                 """)
                 cursor.execute("""
@@ -286,7 +466,9 @@ def init_db() -> None:
                     `created_at` DOUBLE NOT NULL,
                     `expires_at` DOUBLE NOT NULL,
                     `used_at` DOUBLE DEFAULT NULL,
-                    `requested_ip` VARCHAR(64)
+                    `requested_ip` VARCHAR(64),
+                    INDEX `idx_sec_tokens_user` (`user_id`, `purpose`),
+                    CONSTRAINT `fk_sec_tokens_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
                 """)
                 cursor.execute("""
@@ -301,7 +483,11 @@ def init_db() -> None:
                     `outcome` VARCHAR(32) NOT NULL,
                     `ip_address` VARCHAR(64),
                     `details_json` TEXT,
-                    `created_at` DOUBLE NOT NULL
+                    `prev_hash` VARCHAR(64),
+                    `entry_hash` VARCHAR(64),
+                    `created_at` DOUBLE NOT NULL,
+                    INDEX `idx_audit_created` (`created_at`),
+                    INDEX `idx_audit_event` (`event_type`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
                 """)
                 cursor.execute("""
@@ -323,7 +509,43 @@ def init_db() -> None:
                     `client_key` VARCHAR(128) NOT NULL,
                     `ip_address` VARCHAR(64),
                     `endpoint` VARCHAR(128),
-                    `created_at` DOUBLE NOT NULL
+                    `created_at` DOUBLE NOT NULL,
+                    INDEX `idx_rl_events_created` (`created_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+                """)
+                cursor.execute("""
+                CREATE TABLE IF NOT EXISTS `rate_limit_hits` (
+                    `id` INT AUTO_INCREMENT PRIMARY KEY,
+                    `bucket` VARCHAR(64) NOT NULL,
+                    `client_key` VARCHAR(128) NOT NULL,
+                    `created_at` DOUBLE NOT NULL,
+                    INDEX `idx_rl_hits_lookup` (`bucket`, `client_key`, `created_at`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+                """)
+                cursor.execute("""
+                CREATE TABLE IF NOT EXISTS `hardware_devices` (
+                    `device_id` VARCHAR(64) PRIMARY KEY,
+                    `device_name` VARCHAR(128) NOT NULL,
+                    `org_id` VARCHAR(64) DEFAULT 'default',
+                    `token_hash` VARCHAR(64) NOT NULL,
+                    `token_prefix` VARCHAR(16),
+                    `status` VARCHAR(24) DEFAULT 'ACTIVE',
+                    `allowed_ip` VARCHAR(64) DEFAULT '',
+                    `last_seen_at` DOUBLE DEFAULT NULL,
+                    `created_by` VARCHAR(128),
+                    `created_at` DOUBLE NOT NULL,
+                    `rotated_at` DOUBLE DEFAULT NULL,
+                    `revoked_at` DOUBLE DEFAULT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+                """)
+                cursor.execute("""
+                CREATE TABLE IF NOT EXISTS `hardware_nonces` (
+                    `nonce_hash` VARCHAR(64) PRIMARY KEY,
+                    `device_id` VARCHAR(64) NOT NULL,
+                    `created_at` DOUBLE NOT NULL,
+                    `expires_at` DOUBLE NOT NULL,
+                    INDEX `idx_hw_nonces_exp` (`device_id`, `expires_at`),
+                    CONSTRAINT `fk_hw_nonces_dev` FOREIGN KEY (`device_id`) REFERENCES `hardware_devices`(`device_id`) ON DELETE CASCADE
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
                 """)
                 cursor.execute("""
@@ -353,15 +575,19 @@ def init_db() -> None:
             mysql_conn.commit()
             return
         except Exception as e:
-            print(f"[DATABASE ERROR] Failed initializing MySQL tables, falling back to SQLite: {e}")
+            print("[DATABASE ERROR] MySQL schema initialization failed.")
+            if not is_sqlite_fallback_allowed():
+                raise DatabaseUnavailableError("MySQL schema initialization failed in production mode.") from e
         finally:
             mysql_conn.close()
 
+    if not is_sqlite_fallback_allowed():
+        raise DatabaseUnavailableError(
+            "MySQL server unreachable or unconfigured; SQLite fallback is prohibited in production."
+        )
+
     DB_ENGINE = "sqlite"
-    print(
-        f"[DATABASE] MySQL server not reachable on {MYSQL_HOST}:{MYSQL_PORT}. "
-        "Falling back to persistent SQLite Engine (trapwire.db)."
-    )
+    print("[DATABASE] MySQL unreachable in non-prod mode; using local SQLite Engine.")
     conn = get_sqlite_connection()
     try:
         c = conn.cursor()
@@ -462,6 +688,7 @@ def init_db() -> None:
             last_login_at REAL,
             password_changed_at REAL,
             must_rotate_password INTEGER DEFAULT 0,
+            last_totp_step INTEGER DEFAULT 0,
             created_by TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
@@ -504,7 +731,8 @@ def init_db() -> None:
             last_seen_at REAL NOT NULL,
             expires_at REAL NOT NULL,
             revoked_at REAL DEFAULT NULL,
-            revoked_reason TEXT
+            revoked_reason TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
         """)
         c.execute("""
@@ -515,7 +743,8 @@ def init_db() -> None:
             created_at REAL NOT NULL,
             expires_at REAL NOT NULL,
             used_at REAL DEFAULT NULL,
-            requested_ip TEXT
+            requested_ip TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
         """)
         c.execute("""
@@ -530,6 +759,8 @@ def init_db() -> None:
             outcome TEXT NOT NULL,
             ip_address TEXT,
             details_json TEXT,
+            prev_hash TEXT,
+            entry_hash TEXT,
             created_at REAL NOT NULL
         );
         """)
@@ -556,6 +787,39 @@ def init_db() -> None:
         );
         """)
         c.execute("""
+        CREATE TABLE IF NOT EXISTS rate_limit_hits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bucket TEXT NOT NULL,
+            client_key TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        """)
+        c.execute("""
+        CREATE TABLE IF NOT EXISTS hardware_devices (
+            device_id TEXT PRIMARY KEY,
+            device_name TEXT NOT NULL,
+            org_id TEXT DEFAULT 'default',
+            token_hash TEXT NOT NULL,
+            token_prefix TEXT,
+            status TEXT DEFAULT 'ACTIVE',
+            allowed_ip TEXT DEFAULT '',
+            last_seen_at REAL DEFAULT NULL,
+            created_by TEXT,
+            created_at REAL NOT NULL,
+            rotated_at REAL DEFAULT NULL,
+            revoked_at REAL DEFAULT NULL
+        );
+        """)
+        c.execute("""
+        CREATE TABLE IF NOT EXISTS hardware_nonces (
+            nonce_hash TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            FOREIGN KEY (device_id) REFERENCES hardware_devices(device_id) ON DELETE CASCADE
+        );
+        """)
+        c.execute("""
         CREATE TABLE IF NOT EXISTS privacy_requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             request_id TEXT UNIQUE,
@@ -579,10 +843,18 @@ def init_db() -> None:
         );
         """)
         _migrate_schema(c, "sqlite")
-        try:
-            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)")
-        except Exception:
-            pass
+        for idx_sql in (
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_sec_tokens_user ON security_tokens(user_id, purpose)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_rl_hits_lookup ON rate_limit_hits(bucket, client_key, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_hw_nonces_exp ON hardware_nonces(device_id, expires_at)",
+        ):
+            try:
+                c.execute(idx_sql)
+            except Exception:
+                pass
         conn.commit()
     finally:
         conn.close()
@@ -604,7 +876,12 @@ _SCHEMA_ADDITIONS = {
         ("last_login_at", "DOUBLE", "REAL"),
         ("password_changed_at", "DOUBLE", "REAL"),
         ("must_rotate_password", "TINYINT(1) DEFAULT 0", "INTEGER DEFAULT 0"),
+        ("last_totp_step", "BIGINT DEFAULT 0", "INTEGER DEFAULT 0"),
         ("created_by", "VARCHAR(128)", "TEXT"),
+    ],
+    "audit_logs": [
+        ("prev_hash", "VARCHAR(64)", "TEXT"),
+        ("entry_hash", "VARCHAR(64)", "TEXT"),
     ],
     "alerts": [
         ("meta_json", "TEXT", "TEXT"),
@@ -1083,7 +1360,7 @@ def db_get_auth_user(identifier: str) -> Optional[Dict[str, Any]]:
             f"SELECT id, username, name, email, role, dept, status, password_hash, "
             f"mfa_enabled, mfa_secret_enc, recovery_hashes_json, email_verified, "
             f"failed_attempts, locked_until, last_login_at, password_changed_at, "
-            f"must_rotate_password, created_by "
+            f"must_rotate_password, COALESCE(last_totp_step, 0) AS last_totp_step, created_by "
             f"FROM users WHERE LOWER(username) = LOWER({ph}) OR LOWER(email) = LOWER({ph}) LIMIT 1",
             (ident, ident),
         )
@@ -1113,6 +1390,7 @@ def db_get_auth_user(identifier: str) -> Optional[Dict[str, Any]]:
             "last_login_at": r["last_login_at"],
             "password_changed_at": r["password_changed_at"],
             "must_rotate_password": bool(r["must_rotate_password"]),
+            "last_totp_step": int(r["last_totp_step"] or 0),
             "created_by": r["created_by"] or "",
         }
 
@@ -1177,10 +1455,14 @@ def db_upsert_auth_user(
 
 
 def db_record_login_failure(user_id: int) -> tuple[int, float]:
+    """Atomically increment failed_attempts and set lockout expiry under DB transaction lock."""
     now = time.time()
-    with _db_cursor(commit=True) as (eng, cur):
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
         ph = "%s" if eng == "mysql" else "?"
-        cur.execute(f"SELECT failed_attempts FROM users WHERE id = {ph}", (user_id,))
+        if eng == "mysql":
+            cur.execute(f"SELECT failed_attempts FROM users WHERE id = {ph} FOR UPDATE", (user_id,))
+        else:
+            cur.execute(f"SELECT failed_attempts FROM users WHERE id = {ph}", (user_id,))
         row = cur.fetchone()
         attempts = (int(row["failed_attempts"] or 0) if row else 0) + 1
         locked_until = 0.0
@@ -1191,6 +1473,69 @@ def db_record_login_failure(user_id: int) -> tuple[int, float]:
             (attempts, locked_until, user_id),
         )
         return attempts, locked_until
+
+
+def db_consume_totp_step(user_id: int, totp_step: int) -> bool:
+    """Atomically record TOTP time-step so an OTP cannot be replayed within valid_window."""
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        if eng == "mysql":
+            cur.execute(f"SELECT COALESCE(last_totp_step, 0) AS s FROM users WHERE id = {ph} FOR UPDATE", (user_id,))
+        else:
+            cur.execute(f"SELECT COALESCE(last_totp_step, 0) AS s FROM users WHERE id = {ph}", (user_id,))
+        row = cur.fetchone()
+        if not row or int(row["s"] or 0) >= int(totp_step):
+            return False
+        cur.execute(
+            f"UPDATE users SET last_totp_step = {ph} WHERE id = {ph} AND COALESCE(last_totp_step, 0) < {ph}",
+            (int(totp_step), user_id, int(totp_step)),
+        )
+        return (cur.rowcount or 0) > 0
+
+
+def db_consume_recovery_code(user_id: int, candidate_code: str) -> bool:
+    """Atomically validate and remove one single-use recovery code inside a transaction."""
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        if eng == "mysql":
+            cur.execute(f"SELECT recovery_hashes_json FROM users WHERE id = {ph} FOR UPDATE", (user_id,))
+        else:
+            cur.execute(f"SELECT recovery_hashes_json FROM users WHERE id = {ph}", (user_id,))
+        row = cur.fetchone()
+        if not row:
+            return False
+        try:
+            stored = json.loads(row["recovery_hashes_json"] or "[]")
+        except Exception:
+            stored = []
+        ok, remaining = security.verify_and_consume_recovery_code(candidate_code, stored)
+        if not ok:
+            return False
+        cur.execute(
+            f"UPDATE users SET recovery_hashes_json = {ph} WHERE id = {ph}",
+            (json.dumps(remaining), user_id),
+        )
+        return True
+
+
+def db_rotate_all_mfa_ciphers() -> Dict[str, int]:
+    """Re-encrypt all enrolled users' mfa_secret_enc from TRAPWIRE_MFA_KEY_PREVIOUS to active key."""
+    stats = {"scanned": 0, "rotated": 0, "failed": 0}
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        cur.execute("SELECT id, mfa_secret_enc FROM users WHERE mfa_enabled = 1 AND mfa_secret_enc IS NOT NULL")
+        for r in cur.fetchall():
+            stats["scanned"] += 1
+            enc = r["mfa_secret_enc"] or ""
+            if not enc:
+                continue
+            new_enc = security.rotate_secret_ciphertext(enc)
+            if not new_enc:
+                stats["failed"] += 1
+                continue
+            cur.execute(f"UPDATE users SET mfa_secret_enc = {ph} WHERE id = {ph}", (new_enc, r["id"]))
+            stats["rotated"] += 1
+    return stats
 
 
 def db_record_login_success(user_id: int) -> None:
@@ -1462,6 +1807,35 @@ def db_consume_security_token(raw_token: str, purpose: str) -> Optional[int]:
 
 
 # --------------------------------------------------------------- audit logs --
+def _compute_audit_entry_hash(
+    prev_hash: str,
+    corr: str,
+    actor: str,
+    role: str,
+    event_type: str,
+    severity: str,
+    target: str,
+    outcome: str,
+    ip_address: str,
+    details_json: str,
+    created_at: float,
+) -> str:
+    payload = "|".join([
+        prev_hash,
+        corr,
+        actor,
+        role,
+        event_type,
+        severity,
+        target,
+        outcome,
+        ip_address,
+        details_json,
+        f"{created_at:.6f}",
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def db_log_audit(
     event_type: str,
     outcome: str = "success",
@@ -1476,21 +1850,78 @@ def db_log_audit(
     try:
         safe_details = security.redact_sensitive_dict(details or {})
         now = time.time()
-        corr = correlation_id or uuid.uuid4().hex[:12]
-        with _db_cursor(commit=True) as (eng, cur):
+        corr = (correlation_id or uuid.uuid4().hex[:12])[:60]
+        actor_u = (actor_username or "")[:60]
+        actor_r = (actor_role or "")[:60]
+        ev = (event_type or "")[:60]
+        sev = (severity or "info")[:16]
+        tgt = (target or "")[:120]
+        outc = (outcome or "")[:30]
+        ip_s = (ip_address or "")[:60]
+        det_json = json.dumps(safe_details, sort_keys=True)
+        with _AUDIT_LOCK:
+            with _db_cursor(commit=True, immediate=True) as (eng, cur):
+                cur.execute("SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
+                last = cur.fetchone()
+                prev_hash = (last["entry_hash"] or "GENESIS") if last else "GENESIS"
+                entry_hash = _compute_audit_entry_hash(
+                    prev_hash, corr, actor_u, actor_r, ev, sev, tgt, outc, ip_s, det_json, now
+                )
+                ph = "%s" if eng == "mysql" else "?"
+                phs = ", ".join([ph] * 12)
+                cur.execute(
+                    f"INSERT INTO audit_logs (correlation_id, actor_username, actor_role, event_type, "
+                    f"severity, target, outcome, ip_address, details_json, prev_hash, entry_hash, created_at) "
+                    f"VALUES ({phs})",
+                    (corr, actor_u, actor_r, ev, sev, tgt, outc, ip_s, det_json, prev_hash, entry_hash, now),
+                )
+    except Exception:
+        print("[AUDIT DB ERROR] Failed to persist security audit record.")
+
+
+def db_verify_audit_chain(limit: int = 1000) -> Dict[str, Any]:
+    """Verify hash-chain integrity over stored audit_logs rows."""
+    checked = 0
+    broken_ids: List[int] = []
+    try:
+        with _db_cursor(commit=False) as (eng, cur):
             ph = "%s" if eng == "mysql" else "?"
-            phs = ", ".join([ph] * 10)
             cur.execute(
-                f"INSERT INTO audit_logs (correlation_id, actor_username, actor_role, event_type, "
-                f"severity, target, outcome, ip_address, details_json, created_at) VALUES ({phs})",
-                (
-                    corr[:60], actor_username[:60], actor_role[:60], event_type[:60],
-                    severity[:16], target[:120], outcome[:30], ip_address[:60],
-                    json.dumps(safe_details), now,
-                ),
+                f"SELECT id, correlation_id, actor_username, actor_role, event_type, severity, "
+                f"target, outcome, ip_address, details_json, prev_hash, entry_hash, created_at "
+                f"FROM audit_logs ORDER BY id ASC LIMIT {ph}",
+                (limit,),
             )
-    except Exception as e:
-        print(f"[AUDIT DB ERROR] {e}")
+            expected_prev = "GENESIS"
+            for r in cur.fetchall():
+                checked += 1
+                prev_h = r["prev_hash"] or ""
+                entry_h = r["entry_hash"] or ""
+                if not prev_h or not entry_h:
+                    broken_ids.append(int(r["id"]))
+                    expected_prev = entry_h or expected_prev
+                    continue
+                if prev_h != expected_prev:
+                    broken_ids.append(int(r["id"]))
+                recomputed = _compute_audit_entry_hash(
+                    prev_h,
+                    r["correlation_id"] or "",
+                    r["actor_username"] or "",
+                    r["actor_role"] or "",
+                    r["event_type"] or "",
+                    r["severity"] or "info",
+                    r["target"] or "",
+                    r["outcome"] or "",
+                    r["ip_address"] or "",
+                    r["details_json"] or "{}",
+                    float(r["created_at"]),
+                )
+                if recomputed != entry_h:
+                    broken_ids.append(int(r["id"]))
+                expected_prev = entry_h
+        return {"ok": len(broken_ids) == 0, "checked": checked, "broken_ids": sorted(set(broken_ids))}
+    except Exception:
+        return {"ok": False, "checked": checked, "broken_ids": broken_ids}
 
 
 def db_get_audit_logs(limit: int = 100, event_type: str = "") -> List[Dict[str, Any]]:
@@ -1625,6 +2056,40 @@ def db_revoke_canary_token(token: str) -> bool:
 
 
 # -------------------------------------------------------------- rate limits --
+def db_check_and_record_rate_limit(bucket: str, client_key: str, limit: int, window_sec: int) -> tuple[bool, int]:
+    """Shared DB sliding-window rate limiter across workers/instances."""
+    now = time.time()
+    cutoff = now - window_sec
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        cur.execute(
+            f"DELETE FROM rate_limit_hits WHERE bucket = {ph} AND client_key = {ph} AND created_at <= {ph}",
+            (bucket[:60], client_key[:120], cutoff),
+        )
+        cur.execute(
+            f"SELECT created_at FROM rate_limit_hits WHERE bucket = {ph} AND client_key = {ph} AND created_at > {ph} ORDER BY created_at ASC",
+            (bucket[:60], client_key[:120], cutoff),
+        )
+        rows = cur.fetchall()
+        if len(rows) >= limit:
+            oldest = float(rows[0]["created_at"])
+            retry_after = max(1, int(oldest + window_sec - now) + 1)
+            return False, retry_after
+        cur.execute(
+            f"INSERT INTO rate_limit_hits (bucket, client_key, created_at) VALUES ({ph}, {ph}, {ph})",
+            (bucket[:60], client_key[:120], now),
+        )
+        return True, 0
+
+
+def db_clear_rate_limit_hits() -> None:
+    try:
+        with _db_cursor(commit=True) as (_eng, cur):
+            cur.execute("DELETE FROM rate_limit_hits")
+    except Exception:
+        pass
+
+
 def db_record_rate_limit(bucket: str, client_key: str, ip_address: str, endpoint: str) -> None:
     try:
         with _db_cursor(commit=True) as (eng, cur):
@@ -1636,6 +2101,150 @@ def db_record_rate_limit(bucket: str, client_key: str, ip_address: str, endpoint
             )
     except Exception:
         pass
+
+
+# --------------------------------------------------------- hardware devices --
+def db_register_hardware_device(
+    device_id: str,
+    device_name: str,
+    created_by: str,
+    org_id: str = "default",
+    allowed_ip: str = "",
+) -> Dict[str, Any]:
+    raw_token = security.generate_token(32)
+    t_hash = security.hash_token(raw_token)
+    now = time.time()
+    clean_id = device_id.strip()[:64]
+    with _db_cursor(commit=True) as (eng, cur):
+        if eng == "mysql":
+            cur.execute(
+                "INSERT INTO hardware_devices (device_id, device_name, org_id, token_hash, token_prefix, status, allowed_ip, created_by, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE device_name=%s, org_id=%s, token_hash=%s, token_prefix=%s, status='ACTIVE', allowed_ip=%s, rotated_at=%s, revoked_at=NULL",
+                (
+                    clean_id, device_name[:120], org_id[:64], t_hash, raw_token[:8], allowed_ip[:64], created_by[:120], now,
+                    device_name[:120], org_id[:64], t_hash, raw_token[:8], allowed_ip[:64], now,
+                ),
+            )
+        else:
+            cur.execute(
+                "INSERT INTO hardware_devices (device_id, device_name, org_id, token_hash, token_prefix, status, allowed_ip, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?) "
+                "ON CONFLICT(device_id) DO UPDATE SET device_name=excluded.device_name, org_id=excluded.org_id, "
+                "token_hash=excluded.token_hash, token_prefix=excluded.token_prefix, status='ACTIVE', allowed_ip=excluded.allowed_ip, rotated_at=?, revoked_at=NULL",
+                (clean_id, device_name[:120], org_id[:64], t_hash, raw_token[:8], allowed_ip[:64], created_by[:120], now, now),
+            )
+    return {
+        "device_id": clean_id,
+        "device_name": device_name[:120],
+        "org_id": org_id[:64],
+        "status": "ACTIVE",
+        "token_prefix": raw_token[:8],
+        "device_token": raw_token,
+    }
+
+
+def db_rotate_hardware_device(device_id: str) -> Optional[Dict[str, Any]]:
+    raw_token = security.generate_token(32)
+    t_hash = security.hash_token(raw_token)
+    now = time.time()
+    with _db_cursor(commit=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        cur.execute(
+            f"UPDATE hardware_devices SET token_hash={ph}, token_prefix={ph}, status='ACTIVE', rotated_at={ph}, revoked_at=NULL WHERE device_id={ph}",
+            (t_hash, raw_token[:8], now, device_id),
+        )
+        if (cur.rowcount or 0) == 0:
+            return None
+    return {"device_id": device_id, "token_prefix": raw_token[:8], "device_token": raw_token, "rotated_at": now}
+
+
+def db_revoke_hardware_device(device_id: str) -> bool:
+    with _db_cursor(commit=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        cur.execute(
+            f"UPDATE hardware_devices SET status='REVOKED', revoked_at={ph} WHERE device_id={ph} AND status != 'REVOKED'",
+            (time.time(), device_id),
+        )
+        return (cur.rowcount or 0) > 0
+
+
+def db_list_hardware_devices(limit: int = 100) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    try:
+        with _db_cursor(commit=False) as (eng, cur):
+            ph = "%s" if eng == "mysql" else "?"
+            cur.execute(
+                f"SELECT device_id, device_name, org_id, token_prefix, status, allowed_ip, last_seen_at, created_by, created_at, rotated_at, revoked_at "
+                f"FROM hardware_devices ORDER BY created_at DESC LIMIT {ph}",
+                (limit,),
+            )
+            for r in cur.fetchall():
+                rows.append({
+                    "device_id": r["device_id"],
+                    "device_name": r["device_name"],
+                    "org_id": r["org_id"] or "default",
+                    "token_prefix": r["token_prefix"] or "",
+                    "status": r["status"] or "ACTIVE",
+                    "allowed_ip": r["allowed_ip"] or "",
+                    "last_seen_at": r["last_seen_at"],
+                    "created_by": r["created_by"] or "",
+                    "created_at": float(r["created_at"]),
+                    "rotated_at": r["rotated_at"],
+                    "revoked_at": r["revoked_at"],
+                })
+    except Exception:
+        pass
+    return rows
+
+
+def db_authenticate_hardware_device(
+    device_id: str,
+    raw_token: str,
+    ts_val: float,
+    nonce: str,
+    client_ip: str = "",
+    max_skew_sec: int = 60,
+) -> tuple[bool, str, Optional[dict]]:
+    """Verify per-device credential, allowed IP, timestamp window, and one-time replay nonce."""
+    now = time.time()
+    if abs(now - float(ts_val)) > max_skew_sec:
+        return False, "Timestamp outside acceptable replay window.", None
+    clean_nonce = (nonce or "").strip()
+    if len(clean_nonce) < 12 or len(clean_nonce) > 128:
+        return False, "Invalid or missing X-Hardware-Nonce.", None
+    provided_hash = security.hash_token(raw_token)
+    nonce_hash = security.hash_token(f"{device_id}:{clean_nonce}")
+
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        cur.execute(
+            f"SELECT device_id, device_name, org_id, token_hash, status, allowed_ip FROM hardware_devices WHERE device_id = {ph} LIMIT 1",
+            (device_id,),
+        )
+        dev = cur.fetchone()
+        if not dev or dev["status"] != "ACTIVE":
+            return False, "Unknown or revoked hardware device.", None
+        import hmac as _hmac
+        if not _hmac.compare_digest(dev["token_hash"], provided_hash):
+            return False, "Invalid device credential.", None
+        if dev["allowed_ip"] and client_ip and dev["allowed_ip"] != client_ip:
+            return False, "Client IP does not match device binding.", None
+
+        cur.execute(f"DELETE FROM hardware_nonces WHERE expires_at <= {ph}", (now,))
+        cur.execute(f"SELECT nonce_hash FROM hardware_nonces WHERE nonce_hash = {ph} LIMIT 1", (nonce_hash,))
+        if cur.fetchone():
+            return False, "Replayed hardware nonce detected.", None
+        cur.execute(
+            f"INSERT INTO hardware_nonces (nonce_hash, device_id, created_at, expires_at) VALUES ({ph}, {ph}, {ph}, {ph})",
+            (nonce_hash, device_id, now, now + max_skew_sec * 2),
+        )
+        cur.execute(f"UPDATE hardware_devices SET last_seen_at = {ph} WHERE device_id = {ph}", (now, device_id))
+        return True, "ok", {
+            "device_id": dev["device_id"],
+            "device_name": dev["device_name"],
+            "org_id": dev["org_id"] or "default",
+        }
 
 
 def db_get_rate_limit_events(limit: int = 100) -> List[Dict[str, Any]]:
@@ -1850,23 +2459,78 @@ def db_set_setting(key: str, value: str, updated_by: str) -> None:
 
 
 def db_enforce_retention() -> Dict[str, int]:
-    """Prune expired sessions & rate-limit telemetry per retention policy (logs >=180d kept)."""
+    """Prune expired sessions & transient rate-limit/nonce telemetry (audit logs >=180d kept)."""
     now = time.time()
     settings = db_get_settings()
     log_days = max(180, int(settings.get("retention_log_days", "180") or 180))
     log_cutoff = now - (log_days * 86400)
     session_cutoff = now - (7 * 86400)
     rl_cutoff = now - (30 * 86400)
-    pruned = {"expired_sessions": 0, "old_rate_limits": 0, "old_audit_logs": 0}
+    pruned = {"expired_sessions": 0, "old_rate_limits": 0, "old_audit_logs": 0, "expired_nonces": 0}
     with _db_cursor(commit=True) as (eng, cur):
         ph = "%s" if eng == "mysql" else "?"
         cur.execute(f"DELETE FROM sessions WHERE expires_at < {ph} OR (revoked_at IS NOT NULL AND revoked_at < {ph})", (session_cutoff, session_cutoff))
         pruned["expired_sessions"] = cur.rowcount or 0
         cur.execute(f"DELETE FROM rate_limit_events WHERE created_at < {ph}", (rl_cutoff,))
         pruned["old_rate_limits"] = cur.rowcount or 0
+        cur.execute(f"DELETE FROM rate_limit_hits WHERE created_at < {ph}", (now - 86400,))
+        cur.execute(f"DELETE FROM hardware_nonces WHERE expires_at < {ph}", (now,))
+        pruned["expired_nonces"] = cur.rowcount or 0
         cur.execute(f"DELETE FROM audit_logs WHERE created_at < {ph}", (log_cutoff,))
         pruned["old_audit_logs"] = cur.rowcount or 0
     return pruned
+
+
+def db_export_logical_backup() -> Dict[str, Any]:
+    """Create integrity-checksummed logical JSON snapshot for backup/restore verification."""
+    tables = (
+        "orders",
+        "projects",
+        "incidents",
+        "submitted_reports",
+        "privacy_requests",
+        "system_settings",
+        "canary_tokens",
+        "hardware_devices",
+        "audit_logs",
+    )
+    dump: Dict[str, Any] = {"created_at": time.time(), "engine": DB_ENGINE, "tables": {}}
+    with _db_cursor(commit=False) as (_eng, cur):
+        for t in tables:
+            safe_t = security.validate_sql_identifier(t)
+            cur.execute(f"SELECT * FROM {safe_t}")
+            dump["tables"][safe_t] = [dict(r) for r in cur.fetchall()]
+    canonical = json.dumps(dump["tables"], sort_keys=True, default=str).encode("utf-8")
+    dump["sha256"] = hashlib.sha256(canonical).hexdigest()
+    return dump
+
+
+def db_restore_logical_backup(snapshot: Dict[str, Any]) -> Dict[str, int]:
+    """Verify snapshot checksum and transactionally restore logical tables into an isolated DB."""
+    if not isinstance(snapshot, dict) or "tables" not in snapshot or "sha256" not in snapshot:
+        raise ValueError("Invalid backup snapshot structure.")
+    canonical = json.dumps(snapshot["tables"], sort_keys=True, default=str).encode("utf-8")
+    actual_hash = hashlib.sha256(canonical).hexdigest()
+    if actual_hash != snapshot["sha256"]:
+        raise ValueError("Backup integrity checksum mismatch — possible tampering or corruption.")
+
+    restored: Dict[str, int] = {}
+    with _db_cursor(commit=True, immediate=True) as (eng, cur):
+        ph = "%s" if eng == "mysql" else "?"
+        for tbl_name, rows in snapshot["tables"].items():
+            safe_t = security.validate_sql_identifier(tbl_name)
+            cur.execute(f"DELETE FROM {safe_t}")
+            count = 0
+            for row in rows:
+                if not row:
+                    continue
+                cols = [security.validate_sql_identifier(k) for k in row.keys()]
+                col_list = ", ".join(cols)
+                phs = ", ".join([ph] * len(cols))
+                cur.execute(f"INSERT INTO {safe_t} ({col_list}) VALUES ({phs})", tuple(row[c] for c in cols))
+                count += 1
+            restored[safe_t] = count
+    return restored
 
 
 # ---------------------------------------------------------------- projects --

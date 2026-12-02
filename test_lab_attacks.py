@@ -67,7 +67,8 @@ with tempfile.TemporaryDirectory() as tmp:
     database.init_db()
     lab.init_lab_db()
 
-    provision_admin.provision_user("lab_soc", "labsoc@example.test", "Cobalt!LabAuth#77", role="Administrator")
+    prov = provision_admin.provision_user("lab_soc", "labsoc@example.test", "Cobalt!LabAuth#77", role="Administrator", enable_mfa=True)
+    import pyotp
 
     port = _free_port()
     B = f"http://127.0.0.1:{port}"
@@ -133,7 +134,10 @@ with tempfile.TemporaryDirectory() as tmp:
         soc.trust_env = False
         lp = soc.get(f"{B}/company/login", timeout=5)
         csrf = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', lp.text).group(1)
-        assert soc.post(f"{B}/api/login", json={"username": "lab_soc", "password": "Cobalt!LabAuth#77"}, headers={"X-CSRF-Token": csrf}, timeout=5).status_code == 200
+        r_l = soc.post(f"{B}/api/login", json={"username": "lab_soc", "password": "Cobalt!LabAuth#77"}, headers={"X-CSRF-Token": csrf}, timeout=5)
+        assert r_l.status_code == 200 and r_l.json().get("mfa_required") is True
+        r_m = soc.post(f"{B}/api/login/mfa", json={"code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": r_l.json()["csrf_token"]}, timeout=5)
+        assert r_m.status_code == 200
 
         alerts = soc.get(f"{B}/api/alerts", timeout=5).json()
         msgs = " || ".join(a["message"] for a in alerts)

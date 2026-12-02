@@ -20,6 +20,16 @@ app = FastAPI(
     openapi_url=None if security.is_production() else "/openapi.json",
 )
 
+
+@app.middleware("http")
+async def attacker_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
 _allowed_origins = security.get_allowed_cors_origins()
 app.add_middleware(
     CORSMiddleware,
@@ -78,7 +88,7 @@ ATTACK_WORDLIST = [
 @app.get("/attacker/login", response_class=HTMLResponse)
 def attacker_login_page(request: Request):
     _ensure_lab_active()
-    return templates.TemplateResponse("attacker_login.html", {
+    return templates.TemplateResponse(request, "attacker_login.html", {
         "request": request,
         "target_api_base": _resolve_target_api_base(request),
         "console_url": "/console",
@@ -91,7 +101,7 @@ def attacker_login_page(request: Request):
 @app.get("/attacker/console", response_class=HTMLResponse)
 def attacker_console(request: Request):
     _ensure_lab_active()
-    return templates.TemplateResponse("attacker_portal.html", {
+    return templates.TemplateResponse(request, "attacker_portal.html", {
         "request": request,
         "target_username": "demo_operator",
         "wordlist": ATTACK_WORDLIST,

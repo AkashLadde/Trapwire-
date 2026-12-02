@@ -211,6 +211,13 @@ class HardwareHeartbeatModel(_StrictModel):
     services: list[str] = Field(default_factory=list, max_length=20)
 
 
+class HardwareDeviceRegisterModel(_StrictModel):
+    device_id: str = Field(..., min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    device_name: str = Field(..., min_length=2, max_length=120)
+    org_id: str = Field(default="default", min_length=1, max_length=64)
+    allowed_ip: str = Field(default="", max_length=64)
+
+
 class PrivacyRequestModel(_StrictModel):
     request_type: Literal[
         "consent_grant", "consent_withdraw", "access", "correction", "erasure", "support_ticket"
@@ -314,36 +321,19 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def security_and_lab_middleware(request: Request, call_next):
-    """Enforce body size cap, CSP nonce, security response headers & gated lab inspection."""
-    content_length = request.headers.get("content-length")
-    if content_length:
-        try:
-            if int(content_length) > security.MAX_BODY_BYTES:
-                return JSONResponse({"ok": False, "error": "Payload too large."}, status_code=413)
-        except ValueError:
-            return JSONResponse({"ok": False, "error": "Invalid Content-Length header."}, status_code=400)
+class _PayloadTooLargeError(Exception):
+    pass
 
-    nonce = secrets.token_urlsafe(16)
-    request.state.csp_nonce = nonce
 
-    if security.is_lab_enabled():
-        await lab.inspect_http_request(request)
-
-    response = await call_next(request)
-
+def _attach_security_headers(response, request: Request, nonce: str) -> None:
     path = request.url.path
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-
     if request.url.scheme == "https" or security.is_production():
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-
-    # Apply strict nonce-based CSP outside the intentionally vulnerable /lab/shop/* training pages
     if not path.startswith("/lab/shop/"):
         csp = (
             f"default-src 'self'; "
@@ -358,11 +348,73 @@ async def security_and_lab_middleware(request: Request, call_next):
             f"form-action 'self'"
         )
         response.headers.setdefault("Content-Security-Policy", csp)
-
     if path.startswith(("/api/", "/company/", "/dpb", "/canary/")):
         response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         response.headers.setdefault("Pragma", "no-cache")
 
+
+@app.exception_handler(database.DatabaseUnavailableError)
+async def db_unavailable_handler(request: Request, _exc: database.DatabaseUnavailableError):
+    resp = JSONResponse({"ok": False, "error": "Service database unavailable."}, status_code=503)
+    _attach_security_headers(resp, request, getattr(request.state, "csp_nonce", secrets.token_urlsafe(12)))
+    return resp
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, _exc: Exception):
+    resp = JSONResponse({"ok": False, "error": "Internal application error."}, status_code=500)
+    _attach_security_headers(resp, request, getattr(request.state, "csp_nonce", secrets.token_urlsafe(12)))
+    return resp
+
+
+@app.middleware("http")
+async def security_and_lab_middleware(request: Request, call_next):
+    """Enforce Host check, Content-Length & streamed body cap, CSP nonces & security headers."""
+    nonce = secrets.token_urlsafe(16)
+    request.state.csp_nonce = nonce
+
+    host_hdr = request.headers.get("host", "")
+    if host_hdr and not security.is_valid_host_header(host_hdr):
+        resp = JSONResponse({"ok": False, "error": "Invalid Host header."}, status_code=400)
+        _attach_security_headers(resp, request, nonce)
+        return resp
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > security.MAX_BODY_BYTES:
+                resp = JSONResponse({"ok": False, "error": "Payload too large."}, status_code=413)
+                _attach_security_headers(resp, request, nonce)
+                return resp
+        except ValueError:
+            resp = JSONResponse({"ok": False, "error": "Invalid Content-Length header."}, status_code=400)
+            _attach_security_headers(resp, request, nonce)
+            return resp
+
+    orig_receive = getattr(request, "_receive", None)
+    if orig_receive is not None:
+        received_bytes = 0
+
+        async def _bounded_receive():
+            nonlocal received_bytes
+            msg = await orig_receive()
+            if msg.get("type") == "http.request":
+                received_bytes += len(msg.get("body", b""))
+                if received_bytes > security.MAX_BODY_BYTES:
+                    raise _PayloadTooLargeError()
+            return msg
+
+        request._receive = _bounded_receive
+
+    if security.is_lab_enabled():
+        await lab.inspect_http_request(request)
+
+    try:
+        response = await call_next(request)
+    except _PayloadTooLargeError:
+        response = JSONResponse({"ok": False, "error": "Payload too large."}, status_code=413)
+
+    _attach_security_headers(response, request, nonce)
     return response
 
 
@@ -429,28 +481,26 @@ def _warm_network_intel_worker() -> None:
     """Resolve host public IP via HTTPS with SSRF validation only when explicitly opted in."""
     global REAL_PUBLIC_IP_CACHE, REAL_PUBLIC_GEO_CACHE
     url = "https://ipwho.is/"
-    ok, _reason = security.validate_outbound_url(url, allowed_hosts={"ipwho.is"})
-    if ok:
-        try:
-            resp = requests.get(url, timeout=1.5, allow_redirects=False)
-            if resp.ok:
-                geo_data = resp.json()
-                if geo_data.get("success"):
-                    REAL_PUBLIC_IP_CACHE = str(geo_data.get("ip") or "127.0.0.1")[:45]
-                    conn = geo_data.get("connection") or {}
-                    tz = geo_data.get("timezone") or {}
-                    REAL_PUBLIC_GEO_CACHE = {
-                        "isp": str(conn.get("isp") or "Unknown ISP")[:80],
-                        "city": str(geo_data.get("city") or "Unknown")[:60],
-                        "country": str(geo_data.get("country") or "Unknown")[:60],
-                        "region": str(geo_data.get("region") or "")[:60],
-                        "org": str(conn.get("org") or conn.get("isp") or "Unknown Org")[:80],
-                        "as": str(conn.get("asn") or "")[:32],
-                        "timezone": str(tz.get("id") or "UTC")[:60],
-                    }
-                    return
-        except Exception:
-            pass
+    try:
+        resp = security.safe_http_get(url, allowed_hosts={"ipwho.is"}, timeout=(1.5, 2.0), max_bytes=65536)
+        if resp.ok:
+            geo_data = resp.json()
+            if geo_data.get("success"):
+                REAL_PUBLIC_IP_CACHE = str(geo_data.get("ip") or "127.0.0.1")[:45]
+                conn = geo_data.get("connection") or {}
+                tz = geo_data.get("timezone") or {}
+                REAL_PUBLIC_GEO_CACHE = {
+                    "isp": str(conn.get("isp") or "Unknown ISP")[:80],
+                    "city": str(geo_data.get("city") or "Unknown")[:60],
+                    "country": str(geo_data.get("country") or "Unknown")[:60],
+                    "region": str(geo_data.get("region") or "")[:60],
+                    "org": str(conn.get("org") or conn.get("isp") or "Unknown Org")[:80],
+                    "as": str(conn.get("asn") or "")[:32],
+                    "timezone": str(tz.get("id") or "UTC")[:60],
+                }
+                return
+    except Exception:
+        pass
     REAL_PUBLIC_IP_CACHE = REAL_PUBLIC_IP_CACHE or "127.0.0.1"
     REAL_PUBLIC_GEO_CACHE = REAL_PUBLIC_GEO_CACHE or dict(_OFFLINE_GEO)
 
@@ -495,28 +545,26 @@ def resolve_ip_geolocation(ip: str) -> dict:
 
     if os.getenv("TRAPWIRE_ENABLE_GEO_LOOKUP", "0") == "1":
         lookup_url = f"https://ipwho.is/{clean}"
-        ok, _ = security.validate_outbound_url(lookup_url, allowed_hosts={"ipwho.is"})
-        if ok:
-            try:
-                resp = requests.get(lookup_url, timeout=1.5, allow_redirects=False)
-                if resp.ok:
-                    j = resp.json()
-                    if j.get("success"):
-                        conn = j.get("connection") or {}
-                        result = {
-                            "isp": str(conn.get("isp") or "Unknown ISP")[:80],
-                            "city": str(j.get("city") or "Unknown")[:60],
-                            "country": str(j.get("country") or "Unknown")[:60],
-                            "org": str(conn.get("org") or conn.get("isp") or "Unknown")[:80],
-                            "region": str(j.get("region") or "")[:60],
-                            "as": str(conn.get("asn") or "")[:32],
-                        }
-                        if len(_GEO_CACHE) > 500:
-                            _GEO_CACHE.clear()
-                        _GEO_CACHE[clean] = result
-                        return result
-            except Exception:
-                pass
+        try:
+            resp = security.safe_http_get(lookup_url, allowed_hosts={"ipwho.is"}, timeout=(1.5, 2.0), max_bytes=65536)
+            if resp.ok:
+                j = resp.json()
+                if j.get("success"):
+                    conn = j.get("connection") or {}
+                    result = {
+                        "isp": str(conn.get("isp") or "Unknown ISP")[:80],
+                        "city": str(j.get("city") or "Unknown")[:60],
+                        "country": str(j.get("country") or "Unknown")[:60],
+                        "org": str(conn.get("org") or conn.get("isp") or "Unknown")[:80],
+                        "region": str(j.get("region") or "")[:60],
+                        "as": str(conn.get("asn") or "")[:32],
+                    }
+                    if len(_GEO_CACHE) > 500:
+                        _GEO_CACHE.clear()
+                    _GEO_CACHE[clean] = result
+                    return result
+        except Exception:
+            pass
 
     fallback = {
         "isp": "External IP (Lookup Disabled/Offline)",
@@ -615,6 +663,14 @@ async def broadcast_alert(alert: dict):
 
     dead = []
     for ws in list(state.ADMIN_SOCKETS):
+        raw_sid = state.ADMIN_SOCKET_SESSIONS.get(ws)
+        if not auth.is_websocket_session_still_valid(raw_sid, permission="alerts:read"):
+            dead.append(ws)
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
+            continue
         try:
             await ws.send_json(alert)
         except Exception:
@@ -622,6 +678,7 @@ async def broadcast_alert(alert: dict):
     for ws in dead:
         if ws in state.ADMIN_SOCKETS:
             state.ADMIN_SOCKETS.remove(ws)
+        state.ADMIN_SOCKET_SESSIONS.pop(ws, None)
 
 
 lab.configure(alert_sink=broadcast_alert, report_sink=auto_submit_report)
@@ -634,9 +691,22 @@ lab.configure(alert_sink=broadcast_alert, report_sink=auto_submit_report)
 @app.get("/healthz")
 @app.get("/api/health")
 def healthz():
+    db_status = database.db_health_check()
+    if not db_status["ok"]:
+        return JSONResponse(
+            {
+                "status": "degraded",
+                "db_ok": False,
+                "db_engine": db_status["engine"],
+                "env": security.get_env_mode(),
+                "lab_enabled": security.is_lab_enabled(),
+            },
+            status_code=503,
+        )
     return JSONResponse({
         "status": "ok",
-        "db_engine": database.DB_ENGINE,
+        "db_ok": True,
+        "db_engine": db_status["engine"],
         "env": security.get_env_mode(),
         "lab_enabled": security.is_lab_enabled(),
     })
@@ -645,7 +715,7 @@ def healthz():
 @app.get("/", response_class=HTMLResponse)
 def landing(request: Request):
     base = str(request.base_url).rstrip("/")
-    return templates.TemplateResponse("index.html", _tpl_ctx(
+    return templates.TemplateResponse(request, "index.html", _tpl_ctx(
         request,
         company_url=f"{base}/company/login",
         attacker_url=f"{base}/attacker/login" if security.is_lab_enabled() else "",
@@ -657,7 +727,7 @@ def company_login_page(request: Request):
     sess = auth.get_session_record(request, allow_unverified_mfa=False)
     if sess:
         return RedirectResponse("/company/dashboard", status_code=302)
-    return templates.TemplateResponse("company_login.html", _tpl_ctx(
+    return templates.TemplateResponse(request, "company_login.html", _tpl_ctx(
         request,
         bootstrap_allowed=(
             database.db_count_auth_users() == 0 and bool(os.getenv("TRAPWIRE_BOOTSTRAP_TOKEN", "").strip())
@@ -678,7 +748,7 @@ def _require_lab_route():
 def attacker_login_page(request: Request):
     _require_lab_route()
     base = str(request.base_url).rstrip("/")
-    return templates.TemplateResponse("attacker_login.html", _tpl_ctx(
+    return templates.TemplateResponse(request, "attacker_login.html", _tpl_ctx(
         request,
         target_api_base=base,
         console_url="/attacker/console",
@@ -691,7 +761,7 @@ def attacker_login_page(request: Request):
 def attacker_console_page(request: Request):
     _require_lab_route()
     base = str(request.base_url).rstrip("/")
-    return templates.TemplateResponse("attacker_portal.html", _tpl_ctx(
+    return templates.TemplateResponse(request, "attacker_portal.html", _tpl_ctx(
         request,
         target_username="demo_operator",
         wordlist=["SimWord01!", "TestPhrase#02", "DecoyKey@03", "SampleCred$04", "AuditPass%05"],
@@ -777,9 +847,26 @@ async def api_auth_register(request: Request):
     )
 
 
+def _find_valid_totp_step(secret: str, code: str, valid_window: int = 1) -> Optional[int]:
+    """Return matching 30s TOTP time-step counter if valid (supports replay blocking)."""
+    clean = re.sub(r"\s+", "", str(code or ""))
+    if not re.fullmatch(r"\d{6}", clean):
+        return None
+    import hmac as _hmac
+    import pyotp as _pyotp
+    totp = _pyotp.TOTP(secret)
+    now_step = int(time.time()) // 30
+    for offset in range(-valid_window, valid_window + 1):
+        step = now_step + offset
+        if step >= 0 and _hmac.compare_digest(totp.at(step * 30), clean):
+            return step
+    return None
+
+
 @app.post("/api/login")
 async def api_login(request: Request):
     ip = security.get_client_ip(request)
+    auth.verify_origin_header(request)
     auth.enforce_rate_limit("login_ip", ip, ip, "/api/login", limit=15, window_sec=60)
 
     # Verify CSRF if pre-auth CSRF token cookie exists (browser flow)
@@ -799,7 +886,6 @@ async def api_login(request: Request):
     now = time.time()
 
     if not user or not user.get("password_hash"):
-        # Perform constant-cost bcrypt check to avoid timing user enumeration
         security.verify_password(password, _DUMMY_BCRYPT_HASH)
         await asyncio.sleep(0.25)
         database.db_log_audit(
@@ -820,7 +906,9 @@ async def api_login(request: Request):
         return JSONResponse({"ok": False, "error": "Invalid credentials or account unavailable."}, status_code=401)
 
     if user["status"].lower() in ("locked", "disabled", "suspended") or float(user.get("locked_until") or 0) > now:
-        await asyncio.sleep(0.3)
+        # Equalize timing & status code (401) to prevent user/lockout enumeration
+        security.verify_password(password, _DUMMY_BCRYPT_HASH)
+        await asyncio.sleep(0.25)
         database.db_log_audit(
             event_type="login_blocked_locked",
             severity="warning",
@@ -830,8 +918,8 @@ async def api_login(request: Request):
             ip_address=ip,
         )
         return JSONResponse(
-            {"ok": False, "error": "Invalid credentials or account temporarily locked."},
-            status_code=423,
+            {"ok": False, "error": "Invalid credentials or account unavailable."},
+            status_code=401,
         )
 
     if not security.verify_password(password, user["password_hash"]):
@@ -873,6 +961,28 @@ async def api_login(request: Request):
         return JSONResponse({
             "ok": True,
             "mfa_required": True,
+            "mfa_enrollment_required": False,
+            "csrf_token": sess["csrf_token"],
+        })
+
+    # Mandatory MFA policy enforcement for privileged roles
+    settings = database.db_get_settings()
+    priv_roles = ("Administrator", "Security Lead")
+    mfa_required_policy = settings.get("policy_mfa_required_for_admin", "true").lower() == "true"
+    if user["role"] in priv_roles and (mfa_required_policy or security.is_production()):
+        sess = auth.issue_new_session(request, user, mfa_verified=False)
+        database.db_log_audit(
+            event_type="login_mfa_enrollment_required",
+            actor_username=user["username"],
+            actor_role=user["role"],
+            target="/api/login",
+            outcome="pending_mfa_enrollment",
+            ip_address=ip,
+        )
+        return JSONResponse({
+            "ok": True,
+            "mfa_required": True,
+            "mfa_enrollment_required": True,
             "csrf_token": sess["csrf_token"],
         })
 
@@ -909,15 +1019,27 @@ async def api_login_mfa(request: Request, body: MfaVerifyRequest):
     auth.enforce_rate_limit("mfa_verify", f"{user['id']}:{ip}", ip, "/api/login/mfa", limit=6, window_sec=120)
 
     secret = security.decrypt_secret(user.get("mfa_secret_enc") or "")
-    totp_ok = bool(secret and security.verify_totp(secret, body.code))
+    totp_ok = False
     used_recovery = False
 
+    if secret:
+        matched_step = _find_valid_totp_step(secret, body.code, valid_window=1)
+        if matched_step is not None:
+            if not database.db_consume_totp_step(user["id"], matched_step):
+                database.db_log_audit(
+                    event_type="mfa_replay_blocked",
+                    severity="warning",
+                    actor_username=user["username"],
+                    actor_role=user["role"],
+                    target="/api/login/mfa",
+                    outcome="blocked",
+                    ip_address=ip,
+                )
+                raise HTTPException(status_code=401, detail="TOTP verification code already consumed; wait for next code.")
+            totp_ok = True
+
     if not totp_ok:
-        rec_ok, remaining_hashes = security.verify_and_consume_recovery_code(
-            body.code, user.get("recovery_hashes") or []
-        )
-        if rec_ok:
-            database.db_update_user_recovery_hashes(user["id"], remaining_hashes)
+        if database.db_consume_recovery_code(user["id"], body.code):
             used_recovery = True
             totp_ok = True
 
@@ -1031,7 +1153,7 @@ def api_auth_reauth(request: Request, body: ReauthRequest):
 
 @app.post("/api/auth/change-password")
 def api_auth_change_password(request: Request, body: ChangePasswordRequest):
-    sess = auth.require_auth(request, csrf=True)
+    sess = auth.require_auth(request, csrf=True, require_reauth=True)
     user = sess["user"]
     if not security.verify_password(body.current_password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Current password is incorrect.")
@@ -1059,8 +1181,10 @@ def api_auth_change_password(request: Request, body: ChangePasswordRequest):
 
 @app.post("/api/auth/mfa/enroll")
 def api_mfa_enroll_start(request: Request, body: MfaEnrollStartRequest):
-    sess = auth.require_auth(request, csrf=True)
+    sess = auth.require_auth(request, csrf=True, allow_partial_mfa=True)
     user = sess["user"]
+    if user["mfa_enabled"] and not sess.get("mfa_verified"):
+        raise HTTPException(status_code=403, detail="Complete existing MFA challenge before re-enrolling MFA.")
     if not security.verify_password(body.current_password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Current password required before enrolling MFA.")
     secret = security.generate_totp_secret()
@@ -1077,19 +1201,24 @@ def api_mfa_enroll_start(request: Request, body: MfaEnrollStartRequest):
 
 @app.post("/api/auth/mfa/confirm")
 def api_mfa_enroll_confirm(request: Request, body: MfaEnrollConfirmRequest):
-    sess = auth.require_auth(request, csrf=True)
+    sess = auth.require_auth(request, csrf=True, allow_partial_mfa=True)
     user = sess["user"]
+    if user["mfa_enabled"] and not sess.get("mfa_verified"):
+        raise HTTPException(status_code=403, detail="Complete existing MFA challenge before confirming MFA.")
     pending_enc = request.session.get("mfa_pending_enc") or ""
     secret = security.decrypt_secret(pending_enc)
     if not secret:
         raise HTTPException(status_code=400, detail="No pending MFA enrollment in current session.")
-    if not security.verify_totp(secret, body.code):
+    matched_step = _find_valid_totp_step(secret, body.code, valid_window=1)
+    if matched_step is None:
         raise HTTPException(status_code=400, detail="Invalid 6-digit TOTP code.")
 
     plain_codes, hashed_codes = security.generate_recovery_codes()
     database.db_set_user_mfa(user["id"], True, pending_enc, hashed_codes)
+    database.db_consume_totp_step(user["id"], matched_step)
     request.session.pop("mfa_pending_enc", None)
-    database.db_mark_session_mfa(sess["session_id_hash"], True)
+    database.db_revoke_user_sessions(user["id"], reason="mfa_enrolled", except_hash=sess["session_id_hash"])
+    new_sess = auth.issue_new_session(request, user, mfa_verified=True)
     database.db_log_audit(
         event_type="mfa_enabled",
         actor_username=user["username"],
@@ -1098,19 +1227,30 @@ def api_mfa_enroll_confirm(request: Request, body: MfaEnrollConfirmRequest):
         outcome="success",
         ip_address=security.get_client_ip(request),
     )
-    return JSONResponse({"ok": True, "mfa_enabled": True, "recovery_codes": plain_codes})
+    return JSONResponse({
+        "ok": True,
+        "mfa_enabled": True,
+        "csrf_token": new_sess["csrf_token"],
+        "recovery_codes": plain_codes,
+    })
 
 
 @app.post("/api/auth/mfa/disable")
 def api_mfa_disable(request: Request, body: MfaDisableRequest):
     sess = auth.require_auth(request, csrf=True, require_reauth=True)
     user = sess["user"]
+    settings = database.db_get_settings()
+    if user["role"] in ("Administrator", "Security Lead") and (
+        settings.get("policy_mfa_required_for_admin", "true").lower() == "true" or security.is_production()
+    ):
+        raise HTTPException(status_code=403, detail="MFA is mandatory for privileged roles and cannot be disabled.")
     if not security.verify_password(body.current_password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Password verification failed.")
     secret = security.decrypt_secret(user.get("mfa_secret_enc") or "")
     if not secret or not security.verify_totp(secret, body.code):
         raise HTTPException(status_code=401, detail="Current TOTP code required to disable MFA.")
     database.db_set_user_mfa(user["id"], False, "", [])
+    database.db_revoke_user_sessions(user["id"], reason="mfa_disabled", except_hash=sess["session_id_hash"])
     database.db_log_audit(
         event_type="mfa_disabled",
         severity="warning",
@@ -1229,7 +1369,7 @@ def company_dashboard(request: Request):
     records = [_format_order_display(r) for r in orders]
     user = sess["user"]
 
-    return templates.TemplateResponse("dashboard.html", _tpl_ctx(
+    return templates.TemplateResponse(request, "dashboard.html", _tpl_ctx(
         request,
         records=records,
         suspicious=False,
@@ -1309,6 +1449,8 @@ async def api_save_user(request: Request, body: UserCreateModel, sess: dict = _r
         raise HTTPException(status_code=403, detail="Only Administrator can assign privileged roles.")
     if canonical_role == "Administrator" and sess["role"] != "Administrator":
         raise HTTPException(status_code=403, detail="Privilege escalation blocked.")
+    if canonical_role in ("Administrator", "Security Lead") or body.password:
+        auth.require_auth(request, permission="users:write", csrf=True, require_reauth=True)
 
     if body.password:
         uname = body.username or body.email.split("@", 1)[0]
@@ -1597,8 +1739,8 @@ async def attacker_session_event(request: Request, body: AttackerSessionEventMod
 
 @app.get("/api/export")
 async def api_export(request: Request):
-    """Authorized DPDP-protected export (requires orders:export + salted SHA-256 PII protection)."""
-    sess = auth.require_auth(request, permission="orders:export")
+    """Authorized DPDP-protected export (requires orders:export + step-up re-auth + salted SHA-256 PII protection)."""
+    sess = auth.require_auth(request, permission="orders:export", require_reauth=True)
     ip = security.get_client_ip(request)
     orders = database.db_get_orders()
     fmt = (request.query_params.get("format") or "json").lower()
@@ -1624,6 +1766,7 @@ async def api_export(request: Request):
         writer = csv.writer(buf)
         writer.writerow(["order_id", "customer_name_sha256", "item", "order_value", "status", "canary_url"])
         for row in hashed_payload:
+            # nosemgrep: python.django.security.injection.csv-writer-injection.csv-writer-injection
             writer.writerow([
                 security.sanitize_csv_cell(row.get("order_id", "")),
                 security.sanitize_csv_cell(row.get("customer_name", "")),
@@ -1657,7 +1800,7 @@ def api_list_canary_tokens(request: Request):
 
 
 @app.post("/api/canary-tokens")
-def api_create_canary_token(request: Request, body: CanaryCreateModel, sess: dict = _require_dep("canary:manage", csrf=True)):
+def api_create_canary_token(request: Request, body: CanaryCreateModel, sess: dict = _require_dep("canary:manage", csrf=True, reauth=True)):
     token = secrets.token_urlsafe(24)
     rec = database.db_create_canary_token(
         token=token,
@@ -1680,7 +1823,7 @@ def api_create_canary_token(request: Request, body: CanaryCreateModel, sess: dic
 
 @app.delete("/api/canary-tokens/{token}")
 def api_revoke_canary_token(token: str, request: Request):
-    sess = auth.require_auth(request, permission="canary:manage", csrf=True)
+    sess = auth.require_auth(request, permission="canary:manage", csrf=True, require_reauth=True)
     if not security.validate_token_format(token):
         raise HTTPException(status_code=400, detail="Invalid canary token format.")
     if not database.db_revoke_canary_token(token):
@@ -1969,15 +2112,121 @@ async def hardware_mute(
     return JSONResponse({"ok": True, "muted": muted, "hardware": hardware.status()})
 
 
+def _authenticate_edge_hardware(request: Request, fallback_node_id: str) -> str:
+    """Authenticate hardware edge request via registered per-device credential+nonce OR admin session."""
+    ip = security.get_client_ip(request)
+    dev_id = (request.headers.get("x-hardware-device") or "").strip()
+    dev_tok = (request.headers.get("x-hardware-token") or "").strip()
+    ts_hdr = (request.headers.get("x-hardware-timestamp") or "").strip()
+    nonce_hdr = (request.headers.get("x-hardware-nonce") or "").strip()
+
+    if dev_id and dev_tok and ts_hdr and nonce_hdr:
+        auth.enforce_rate_limit("hw_telemetry", f"{dev_id}:{ip}", ip, request.url.path, limit=60, window_sec=60)
+        try:
+            ts_val = float(ts_hdr)
+        except ValueError:
+            raise HTTPException(status_code=401, detail="Invalid X-Hardware-Timestamp header.")
+        ok, reason, dev = database.db_authenticate_hardware_device(dev_id, dev_tok, ts_val, nonce_hdr, client_ip=ip)
+        if not ok or not dev:
+            database.db_log_audit(
+                event_type="hardware_auth_rejected",
+                severity="warning",
+                actor_username=dev_id,
+                target=request.url.path,
+                outcome="blocked",
+                ip_address=ip,
+                details={"reason": reason},
+            )
+            raise HTTPException(status_code=401, detail=reason)
+        return dev["device_id"]
+
+    if dev_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Registered hardware requests must include X-Hardware-Token, X-Hardware-Timestamp, and X-Hardware-Nonce.",
+        )
+
+    if _is_trusted_hardware_ingest(request):
+        auth.enforce_rate_limit("hw_telemetry", f"shared:{ip}", ip, request.url.path, limit=60, window_sec=60)
+        return fallback_node_id
+
+    sess = auth.require_auth(request, permission="hardware:ingest", csrf=True)
+    return sess["username"]
+
+
+@app.get("/api/hardware/devices")
+def hardware_list_devices(request: Request):
+    auth.require_auth(request, permission="hardware:read")
+    return JSONResponse({"ok": True, "devices": database.db_list_hardware_devices()})
+
+
+@app.post("/api/hardware/devices")
+def hardware_register_device(
+    request: Request,
+    body: HardwareDeviceRegisterModel,
+    sess: dict = _require_dep("hardware:manage", csrf=True, reauth=True),
+):
+    rec = database.db_register_hardware_device(
+        device_id=body.device_id,
+        device_name=body.device_name,
+        created_by=sess["username"],
+        org_id=body.org_id,
+        allowed_ip=body.allowed_ip,
+    )
+    database.db_log_audit(
+        event_type="hardware_device_registered",
+        actor_username=sess["username"],
+        actor_role=sess["role"],
+        target=body.device_id,
+        outcome="success",
+        ip_address=security.get_client_ip(request),
+    )
+    return JSONResponse({"ok": True, "device": rec})
+
+
+@app.post("/api/hardware/devices/{device_id}/rotate")
+def hardware_rotate_device(device_id: str, request: Request):
+    sess = auth.require_auth(request, permission="hardware:manage", csrf=True, require_reauth=True)
+    res = database.db_rotate_hardware_device(device_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="Hardware device not found.")
+    database.db_log_audit(
+        event_type="hardware_device_rotated",
+        severity="warning",
+        actor_username=sess["username"],
+        actor_role=sess["role"],
+        target=device_id,
+        outcome="success",
+        ip_address=security.get_client_ip(request),
+    )
+    return JSONResponse({"ok": True, "device": res})
+
+
+@app.post("/api/hardware/devices/{device_id}/revoke")
+def hardware_revoke_device(device_id: str, request: Request):
+    sess = auth.require_auth(request, permission="hardware:manage", csrf=True, require_reauth=True)
+    if not database.db_revoke_hardware_device(device_id):
+        raise HTTPException(status_code=404, detail="Hardware device not found or already revoked.")
+    database.db_log_audit(
+        event_type="hardware_device_revoked",
+        severity="warning",
+        actor_username=sess["username"],
+        actor_role=sess["role"],
+        target=device_id,
+        outcome="success",
+        ip_address=security.get_client_ip(request),
+    )
+    return JSONResponse({"ok": True, "device_id": device_id})
+
+
 @app.post("/api/hardware/telemetry")
 async def hardware_ingest_telemetry(request: Request, body: HardwareTelemetryModel):
-    if not _is_trusted_hardware_ingest(request):
-        auth.require_auth(request, permission="hardware:ingest", csrf=True)
+    auth_actor = _authenticate_edge_hardware(request, body.node_id)
     ip = body.attacker_ip or security.get_client_ip(request)
     alert = state.new_alert(
         f"📡 EDGE SENSOR ({body.node_id}): Activity on {body.service} port {body.port} from {ip}.",
         level=body.level,
-        meta={"type": "port_scan", "ip": ip, "target": f"{body.service}:{body.port}", "payload": body.raw_payload},
+        meta={"type": "port_scan", "ip": ip, "target": f"{body.service}:{body.port}", "payload": body.raw_payload, "device": auth_actor},
     )
     await broadcast_alert(alert)
     return JSONResponse({"ok": True, "alert_id": alert["id"]})
@@ -1985,8 +2234,7 @@ async def hardware_ingest_telemetry(request: Request, body: HardwareTelemetryMod
 
 @app.post("/api/hardware/heartbeat")
 def hardware_ingest_heartbeat(request: Request, body: HardwareHeartbeatModel):
-    if not _is_trusted_hardware_ingest(request):
-        auth.require_auth(request, permission="hardware:ingest", csrf=True)
+    _authenticate_edge_hardware(request, body.node_id)
     return JSONResponse({"ok": True, "node_id": body.node_id, "received_at": time.time()})
 
 
@@ -2001,32 +2249,41 @@ def api_security_overview(request: Request):
     settings = database.db_get_settings()
     sessions = database.db_list_active_sessions(limit=50)
     audits = database.db_get_audit_logs(limit=100)
+    audit_chain = database.db_verify_audit_chain(limit=500)
     rl_events = database.db_get_rate_limit_events(limit=50)
     canaries = database.db_list_canary_tokens(limit=50)
     incidents = database.db_list_incidents(limit=30)
+    devices = database.db_list_hardware_devices(limit=50)
 
-    # Check if CI generated an offline pip-audit artifact; never invent fake scan results
+    # Check verified CI/local scanner reports accurately without claiming unverified green status
     audit_report_file = BASE_DIR / "reports" / "pip-audit.json"
+    bandit_report_file = BASE_DIR / "reports" / "bandit.json"
     dep_status: dict[str, Any] = {
         "available": False,
-        "status_text": "Live SCA scanner unavailable in runtime container; run `pip-audit` via CI/CD workflow.",
+        "state": "PENDING_VERIFICATION",
+        "status_text": "Pending verification: run `pip-audit` and `bandit` and inspect reports/artifacts.",
         "last_checked": None,
     }
     if audit_report_file.is_file():
         dep_status = {
             "available": True,
-            "status_text": "CI dependency scan report present (reports/pip-audit.json).",
+            "state": "VERIFIED",
+            "status_text": "Verified dependency scan report present (reports/pip-audit.json)"
+            + (" + reports/bandit.json" if bandit_report_file.is_file() else "."),
             "last_checked": audit_report_file.stat().st_mtime,
         }
 
     return JSONResponse({
         "ok": True,
         "config": cfg,
+        "db_health": database.db_health_check(),
         "settings": settings,
         "sessions": sessions,
         "audit_logs": audits,
+        "audit_chain": audit_chain,
         "rate_limit_events": rl_events,
         "canary_tokens": canaries,
+        "hardware_devices": devices,
         "incidents": incidents,
         "dependency_scan": dep_status,
         "lab_isolation": {
@@ -2035,8 +2292,8 @@ def api_security_overview(request: Request):
             "lab_db_path": str(lab.LAB_DB_PATH.name),
             "render_isolation_note": (
                 "TRAPWIRE uses a separate SQLite decoy file (honeypot_lab.db) and sandbox folder. "
-                "On single-service PaaS hosts (e.g. Render), disable TRAPWIRE_LAB_MODE=0 in production "
-                "because a single container shares process memory and network namespace."
+                "On single-service PaaS hosts (e.g. Render), keep TRAPWIRE_LAB_MODE=0 in production "
+                "and deploy the isolated container stack (docker-compose.honeypot.yml) for lab demos."
             ),
         },
     })
@@ -2167,25 +2424,39 @@ async def ws_alerts(websocket: WebSocket):
         await websocket.close(code=4429)
         return
 
+    raw_sid = None
+    try:
+        raw_sid = websocket.session.get("sid")
+    except Exception:
+        raw_sid = None
+
     await websocket.accept()
     state.ADMIN_SOCKETS.append(websocket)
+    state.ADMIN_SOCKET_SESSIONS[websocket] = raw_sid
+    idle_ticks = 0
     try:
         while True:
-            msg = await asyncio.wait_for(websocket.receive_text(), timeout=120.0)
-            if len(msg) > 2048:
-                await websocket.close(code=1009)
-                break
-            # Re-verify session not revoked periodically
-            if not auth.authenticate_websocket(websocket, permission="alerts:read"):
+            try:
+                msg = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                idle_ticks = 0
+                if len(msg) > 2048:
+                    await websocket.close(code=1009)
+                    break
+            except asyncio.TimeoutError:
+                idle_ticks += 1
+                if idle_ticks >= 24:  # 120s idle timeout without client ping/activity
+                    break
+            if not auth.is_websocket_session_still_valid(raw_sid, permission="alerts:read"):
                 await websocket.close(code=4401)
                 break
-    except (WebSocketDisconnect, asyncio.TimeoutError):
+    except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
         if websocket in state.ADMIN_SOCKETS:
             state.ADMIN_SOCKETS.remove(websocket)
+        state.ADMIN_SOCKET_SESSIONS.pop(websocket, None)
 
 
 # ---------------------------------------------------------------------------

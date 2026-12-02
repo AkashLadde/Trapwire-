@@ -102,7 +102,8 @@ with tempfile.TemporaryDirectory() as tmp:
     database.init_db()
     lab.init_lab_db()
 
-    provision_admin.provision_user("audit_adm", "auditadm@example.test", "Crystal!Audit#505", role="Administrator")
+    prov = provision_admin.provision_user("audit_adm", "auditadm@example.test", "Crystal!Audit#505", role="Administrator", enable_mfa=True)
+    import pyotp
     anon = TestClient(main.app)
     check("A5 unauthenticated endpoints fail closed (401)", anon.get("/api/orders").status_code == 401 and anon.get("/api/alerts").status_code == 401)
 
@@ -110,8 +111,10 @@ with tempfile.TemporaryDirectory() as tmp:
     lp = admin.get("/company/login")
     csrf = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', lp.text).group(1)
     r_login = admin.post("/api/login", json={"username": "audit_adm", "password": "Crystal!Audit#505"}, headers={"X-CSRF-Token": csrf})
-    check("A6 provisioned admin login succeeds", r_login.status_code == 200 and r_login.json().get("ok") is True)
-    csrf = r_login.json()["csrf_token"]
+    assert r_login.status_code == 200 and r_login.json().get("mfa_required") is True
+    r_mfa = admin.post("/api/login/mfa", json={"code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": r_login.json()["csrf_token"]})
+    check("A6 provisioned admin login + MFA succeeds", r_mfa.status_code == 200 and r_mfa.json().get("ok") is True)
+    csrf = r_mfa.json()["csrf_token"]
 
     before_warn = [a for a in admin.get("/api/alerts").json() if a.get("level") in ("warning", "critical")]
     for _ in range(3):
@@ -126,6 +129,7 @@ with tempfile.TemporaryDirectory() as tmp:
     node_ids = [n.get("id") for n in hw_status.get("nodes", [])]
     check("A8 /api/hardware/status excludes fabricated nodes", node_ids == ["NODE-ESP32"])
 
+    assert admin.post("/api/auth/reauth", json={"password": "Crystal!Audit#505", "mfa_code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": csrf}).status_code == 200
     r_empty_exp = admin.get("/api/export")
     check("A9 empty orders /api/export returns [] with CSPRNG X-Canary-Tracking-Url", r_empty_exp.status_code == 200 and r_empty_exp.json() == [] and bool(r_empty_exp.headers.get("X-Canary-Tracking-Url")))
 
@@ -144,7 +148,7 @@ with tempfile.TemporaryDirectory() as tmp:
     u_email = "audit.user@example.test"
     r_u_add = admin.post("/api/users", json={"name": "Audit Tester", "email": u_email, "role": "Viewer", "dept": "SOC"}, headers={"X-CSRF-Token": csrf})
     r_u_list = admin.get("/api/users").json().get("users", [])
-    assert admin.post("/api/auth/reauth", json={"password": "Crystal!Audit#505"}, headers={"X-CSRF-Token": csrf}).status_code == 200
+    assert admin.post("/api/auth/reauth", json={"password": "Crystal!Audit#505", "mfa_code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": csrf}).status_code == 200
     r_u_del = admin.delete(f"/api/users/{u_email}", headers={"X-CSRF-Token": csrf})
     r_u_del2 = admin.delete(f"/api/users/{u_email}", headers={"X-CSRF-Token": csrf})
     check("A14 /api/users CRUD + re-auth delete + 404", r_u_add.status_code == 200 and any(u["email"] == u_email for u in r_u_list) and r_u_del.status_code == 200 and r_u_del2.status_code == 404)

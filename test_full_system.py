@@ -35,7 +35,8 @@ with tempfile.TemporaryDirectory() as tmp:
     database.init_db()
     lab.init_lab_db()
 
-    provision_admin.provision_user("e2e_admin", "e2eadm@example.test", "Quartz!E2EPass#91", role="Administrator")
+    prov = provision_admin.provision_user("e2e_admin", "e2eadm@example.test", "Quartz!E2EPass#91", role="Administrator", enable_mfa=True)
+    import pyotp
     client = TestClient(main.app)
     anon = TestClient(main.app)
 
@@ -69,8 +70,10 @@ with tempfile.TemporaryDirectory() as tmp:
     lp = client.get("/company/login")
     csrf = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', lp.text).group(1)
     r_login = client.post("/api/login", json={"username": "e2e_admin", "password": "Quartz!E2EPass#91"}, headers={"X-CSRF-Token": csrf})
-    assert r_login.status_code == 200
-    csrf = r_login.json()["csrf_token"]
+    assert r_login.status_code == 200 and r_login.json().get("mfa_required") is True
+    r_mfa = client.post("/api/login/mfa", json={"code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": r_login.json()["csrf_token"]})
+    assert r_mfa.status_code == 200
+    csrf = r_mfa.json()["csrf_token"]
 
     r_create = client.post("/api/orders", json={
         "order_id": "ORD-E2E-TEST-01",
@@ -87,6 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
     }, headers={"X-CSRF-Token": csrf})
     assert r_create.status_code == 200
 
+    assert client.post("/api/auth/reauth", json={"password": "Quartz!E2EPass#91", "mfa_code": pyotp.TOTP(prov["mfa_secret"]).now()}, headers={"X-CSRF-Token": csrf}).status_code == 200
     export_res = client.get("/api/export")
     assert export_res.status_code == 200
     export_records = export_res.json()

@@ -51,6 +51,18 @@ def record_outbound_token_email(email: str, purpose: str, raw_token: str, expire
 def reset_rate_limiter() -> None:
     with _RL_LOCK:
         _RL_BUCKETS.clear()
+    database.db_clear_rate_limit_hits()
+
+
+_CRITICAL_FAIL_CLOSED_BUCKETS = (
+    "login_ip",
+    "login_user",
+    "mfa_verify",
+    "pwd_reset_ip",
+    "pwd_reset_confirm",
+    "bootstrap_ip",
+    "hw_telemetry",
+)
 
 
 def enforce_rate_limit(
@@ -61,21 +73,32 @@ def enforce_rate_limit(
     limit: int,
     window_sec: int,
 ) -> None:
-    now = time.time()
-    cutoff = now - window_sec
-    bkey = (bucket, key)
-    exceeded = False
+    """Shared DB-backed sliding-window rate limiter with fail-closed behavior on sensitive auth buckets."""
+    allowed = False
     retry_after = 1
-    with _RL_LOCK:
-        hits = [t for t in _RL_BUCKETS[bkey] if t > cutoff]
-        if len(hits) >= limit:
-            exceeded = True
-            retry_after = max(1, int(hits[0] + window_sec - now) + 1)
-        else:
-            hits.append(now)
-        _RL_BUCKETS[bkey] = hits
+    try:
+        allowed, retry_after = database.db_check_and_record_rate_limit(bucket, key, limit, window_sec)
+    except Exception:
+        if any(bucket.startswith(p) for p in _CRITICAL_FAIL_CLOSED_BUCKETS) and security.is_production():
+            raise HTTPException(
+                status_code=503,
+                detail="Authentication protection store temporarily unavailable.",
+            )
+        # Non-production / non-critical fallback uses local thread-safe sliding window
+        now = time.time()
+        cutoff = now - window_sec
+        bkey = (bucket, key)
+        with _RL_LOCK:
+            hits = [t for t in _RL_BUCKETS[bkey] if t > cutoff]
+            if len(hits) >= limit:
+                allowed = False
+                retry_after = max(1, int(hits[0] + window_sec - now) + 1)
+            else:
+                hits.append(now)
+                allowed = True
+            _RL_BUCKETS[bkey] = hits
 
-    if exceeded:
+    if not allowed:
         database.db_record_rate_limit(bucket=bucket, client_key=key, ip_address=ip, endpoint=endpoint)
         database.db_log_audit(
             event_type="rate_limit_exceeded",
@@ -322,3 +345,31 @@ def authenticate_websocket(websocket: WebSocket, permission: str = "alerts:read"
     if not security.has_permission(row["role"], permission):
         return None
     return row
+
+
+def is_websocket_session_still_valid(raw_sid: Optional[str], permission: str = "alerts:read") -> bool:
+    """Re-verify live DB session, lock status, and RBAC permission mid-stream."""
+    if not raw_sid:
+        return False
+    row = _validate_session_row(database.db_get_session_by_id(raw_sid))
+    if not row or not row.get("mfa_verified"):
+        return False
+    return security.has_permission(row["role"], permission)
+
+
+def verify_origin_header(request: Request) -> None:
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return
+    expected_origin = f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
+    allowed = set(security.get_allowed_cors_origins()) | {expected_origin}
+    if origin not in allowed:
+        database.db_log_audit(
+            event_type="origin_rejected",
+            severity="warning",
+            target=request.url.path,
+            outcome="blocked",
+            ip_address=security.get_client_ip(request),
+            details={"origin": origin},
+        )
+        raise HTTPException(status_code=403, detail="Origin not allowed.")

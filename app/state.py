@@ -21,6 +21,7 @@ BREACH: dict = {}
 
 # WebSocket connections belonging to authenticated non-suspicious admin sessions
 ADMIN_SOCKETS: list = []
+ADMIN_SOCKET_SESSIONS: dict = {}
 
 # Submitted DPB breach notifications
 SUBMITTED_REPORTS: list[dict] = []

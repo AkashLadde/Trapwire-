@@ -1,0 +1,28 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TRAPWIRE_ENV=development \
+    TRAPWIRE_LAB_MODE=1 \
+    TRAPWIRE_HW=off \
+    TRAPWIRE_LAB_DB=/tmp/honeypot_lab.db
+
+WORKDIR /labapp
+
+RUN groupadd --gid 10002 trapwire_lab && \
+    useradd --uid 10002 --gid 10002 --create-home --shell /usr/sbin/nologin trapwire_lab
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy only isolated lab/attacker modules — NO production database credentials or secrets
+COPY --chown=trapwire_lab:trapwire_lab app/__init__.py app/security.py app/attacker_server.py app/lab.py ./app/
+COPY --chown=trapwire_lab:trapwire_lab templates/attacker_login.html templates/attacker_portal.html ./templates/
+COPY --chown=trapwire_lab:trapwire_lab static/ ./static/
+
+USER trapwire_lab
+
+EXPOSE 9000
+
+CMD ["uvicorn", "app.attacker_server:app", "--host", "0.0.0.0", "--port", "9000"]

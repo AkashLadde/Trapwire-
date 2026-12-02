@@ -73,7 +73,7 @@ def dpb_registry(request: Request):
     except HTTPException:
         return RedirectResponse("/company/login", status_code=302)
     load_from_db()
-    return templates.TemplateResponse("dpb_index.html", {
+    return templates.TemplateResponse(request, "dpb_index.html", {
         "request": request,
         "submissions": list(reversed(SUBMISSIONS)),
     })
@@ -90,7 +90,7 @@ def dpb_detail(ack_number: str, request: Request):
     if not record:
         return HTMLResponse("<h1>No such acknowledgement number on record.</h1>", status_code=404)
     deadline = (record["detected_at"] + 72 * 3600) if record.get("detected_at") else None
-    return templates.TemplateResponse("dpb_detail.html", {
+    return templates.TemplateResponse(request, "dpb_detail.html", {
         "request": request,
         "r": record,
         "deadline": deadline,

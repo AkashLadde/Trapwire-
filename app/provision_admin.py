@@ -84,10 +84,47 @@ def provision_user(
     }
 
 
+def unlock_user_account(identifier: str) -> bool:
+    """Offline break-glass unlock for legitimately locked-out operators/admins."""
+    database.init_db()
+    user = database.db_get_auth_user(identifier)
+    if not user:
+        return False
+    ok = database.db_set_user_lock(user["email"], locked=False)
+    if ok:
+        database.db_log_audit(
+            event_type="user_unlocked_cli",
+            severity="warning",
+            actor_username="cli:provision_admin",
+            actor_role="System",
+            target=user["email"],
+            outcome="success",
+            ip_address="localhost",
+        )
+    return ok
+
+
+def rotate_mfa_encryption_keys() -> dict[str, int]:
+    """Re-encrypt stored user TOTP secrets under current TRAPWIRE_MFA_KEY."""
+    database.init_db()
+    stats = database.db_rotate_all_mfa_ciphers()
+    database.db_log_audit(
+        event_type="mfa_encryption_keys_rotated",
+        severity="warning",
+        actor_username="cli:provision_admin",
+        actor_role="System",
+        target="users.mfa_secret_enc",
+        outcome="success",
+        ip_address="localhost",
+        details=stats,
+    )
+    return stats
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Provision or update a TRAPWIRE user account.")
-    parser.add_argument("--username", required=True, help="Login username (>=3 chars)")
-    parser.add_argument("--email", required=True, help="Operator email address")
+    parser = argparse.ArgumentParser(description="Provision or manage TRAPWIRE operator accounts.")
+    parser.add_argument("--username", help="Login username (>=3 chars)")
+    parser.add_argument("--email", help="Operator email address")
     parser.add_argument("--name", default="", help="Display name")
     parser.add_argument(
         "--role",
@@ -101,7 +138,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Read password from stdin (for scripted provisioning)",
     )
+    parser.add_argument("--unlock", metavar="IDENTIFIER", help="Break-glass unlock an existing account")
+    parser.add_argument("--rotate-mfa-key", action="store_true", help="Re-encrypt stored MFA secrets with active TRAPWIRE_MFA_KEY")
     args = parser.parse_args(argv)
+
+    if args.unlock:
+        ok = unlock_user_account(args.unlock)
+        if not ok:
+            print(f"Error: user '{args.unlock}' not found.", file=sys.stderr)
+            return 1
+        print(f"[UNLOCKED] account={args.unlock}")
+        return 0
+
+    if args.rotate_mfa_key:
+        stats = rotate_mfa_encryption_keys()
+        print(f"[MFA KEY ROTATION] scanned={stats['scanned']} rotated={stats['rotated']} failed={stats['failed']}")
+        return 1 if stats["failed"] else 0
+
+    if not args.username or not args.email:
+        parser.error("--username and --email are required when provisioning an account.")
 
     if args.password_stdin:
         password = sys.stdin.readline().rstrip("\r\n")

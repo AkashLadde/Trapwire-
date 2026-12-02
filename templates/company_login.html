@@ -413,6 +413,36 @@
         <button type="button" class="quick-fill-btn" id="mfaCancelBtn" style="margin-top:8px;">Back to Login</button>
       </form>
 
+      <!-- Mandatory Privileged Account MFA Enrollment Panel -->
+      <div id="mfaEnrollPanel" style="display:none;">
+        <p style="font-size:0.8rem;color:#94A3B8;margin:0 0 10px;">
+          MFA is required for privileged roles before entering the SOC console. Confirm your password to generate a TOTP authenticator QR code.
+        </p>
+        <form id="loginMfaStartForm" style="margin-bottom:10px;">
+          <div class="login-input-group">
+            <label for="loginMfaPass">Confirm Password</label>
+            <div class="input-with-icon">
+              <input type="password" id="loginMfaPass" placeholder="Current password" style="padding-left:14px;" required>
+            </div>
+          </div>
+          <button type="submit" class="btn-submit-login">Generate Authenticator QR</button>
+        </form>
+        <div id="loginMfaQrSection" style="display:none;background:rgba(15,23,42,0.8);border:1px solid rgba(56,189,248,0.25);padding:12px;border-radius:8px;margin-bottom:10px;">
+          <div id="loginMfaQrWrap" style="background:#fff;padding:8px;border-radius:6px;display:inline-block;margin-bottom:8px;"></div>
+          <div style="font-size:0.75rem;color:#CBD5E1;">Manual key: <code id="loginMfaSecret" style="color:#38BDF8;"></code></div>
+          <form id="loginMfaConfirmForm" style="margin-top:10px;">
+            <div class="login-input-group">
+              <label for="loginMfaConfirmCode">6-Digit TOTP Code</label>
+              <div class="input-with-icon">
+                <input type="text" id="loginMfaConfirmCode" placeholder="123456" style="padding-left:14px;" required>
+              </div>
+            </div>
+            <button type="submit" class="btn-submit-login">Activate MFA &amp; Sign In</button>
+          </form>
+        </div>
+        <button type="button" class="quick-fill-btn" id="mfaEnrollCancelBtn">Back to Login</button>
+      </div>
+
       <!-- Password Reset Panel -->
       <div id="resetPanel" style="display:none;">
         <form id="resetRequestForm" style="margin-bottom:14px;">
@@ -464,20 +494,38 @@
 
     const loginForm = document.getElementById("companyLoginForm");
     const mfaForm = document.getElementById("mfaVerifyForm");
+    const mfaEnrollPanel = document.getElementById("mfaEnrollPanel");
     const resetPanel = document.getElementById("resetPanel");
     const msg = document.getElementById("loginMsg");
     const heading = document.getElementById("loginHeading");
     const subtitle = document.getElementById("loginSubtitle");
 
+    function safeRenderSvg(container, svgMarkup) {
+      if (!container) return;
+      container.textContent = "";
+      if (!svgMarkup) return;
+      try {
+        const doc = new DOMParser().parseFromString(String(svgMarkup), "image/svg+xml");
+        const svgEl = doc.documentElement;
+        if (svgEl && svgEl.nodeName.toLowerCase() === "svg") {
+          container.appendChild(document.importNode(svgEl, true));
+        }
+      } catch (e) {}
+    }
+
     function showPanel(mode) {
       loginForm.style.display = mode === "login" ? "" : "none";
       mfaForm.style.display = mode === "mfa" ? "" : "none";
+      if (mfaEnrollPanel) mfaEnrollPanel.style.display = mode === "mfa-enroll" ? "" : "none";
       resetPanel.style.display = mode === "reset" ? "" : "none";
       msg.textContent = "";
       msg.className = "login-status-msg";
       if (mode === "mfa") {
         heading.textContent = "MFA Verification";
         subtitle.textContent = "Step 2: Enter your authenticator 6-digit TOTP or single-use recovery code.";
+      } else if (mode === "mfa-enroll") {
+        heading.textContent = "Mandatory MFA Setup";
+        subtitle.textContent = "Privileged accounts require TOTP authenticator enrollment before console access.";
       } else if (mode === "reset") {
         heading.textContent = "Reset Password";
         subtitle.textContent = "Request or redeem a single-use time-limited reset token.";
@@ -490,6 +538,7 @@
     document.getElementById("toggleResetBtn")?.addEventListener("click", () => showPanel("reset"));
     document.getElementById("backToLoginBtn")?.addEventListener("click", () => showPanel("login"));
     document.getElementById("mfaCancelBtn")?.addEventListener("click", () => showPanel("login"));
+    document.getElementById("mfaEnrollCancelBtn")?.addEventListener("click", () => showPanel("login"));
 
     loginForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -514,8 +563,14 @@
         if (data.csrf_token) setCsrfToken(data.csrf_token);
 
         if (res.ok && data.ok && data.mfa_required) {
-          showPanel("mfa");
-          document.getElementById("mfaCodeInput")?.focus();
+          if (data.mfa_enrollment_required) {
+            showPanel("mfa-enroll");
+            const pIn = document.getElementById("loginMfaPass");
+            if (pIn) pIn.value = password;
+          } else {
+            showPanel("mfa");
+            document.getElementById("mfaCodeInput")?.focus();
+          }
           submitBtn.disabled = false;
           submitBtn.textContent = "Sign In to Defender Console";
           return;
@@ -530,16 +585,52 @@
           msg.textContent = "✗ " + (data.detail || data.error || "Authentication failed.");
           msg.className = "login-status-msg error";
           submitBtn.disabled = false;
-          submitBtn.innerHTML = `
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
-            Sign In to Defender Console
-          `;
+          submitBtn.textContent = "Sign In to Defender Console";
         }
       } catch (err) {
         msg.textContent = "Network error connecting to auth service: " + err.message;
         msg.className = "login-status-msg error";
         submitBtn.disabled = false;
         submitBtn.textContent = "Sign In to Defender Console";
+      }
+    });
+
+    document.getElementById("loginMfaStartForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const res = await fetch("/api/auth/mfa/enroll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() },
+        body: JSON.stringify({ current_password: document.getElementById("loginMfaPass").value })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.ok) {
+        document.getElementById("loginMfaQrSection").style.display = "";
+        safeRenderSvg(document.getElementById("loginMfaQrWrap"), d.qr_svg);
+        document.getElementById("loginMfaSecret").textContent = d.secret || "";
+        msg.textContent = "Scan QR in your authenticator app and enter the 6-digit code.";
+        msg.className = "login-status-msg";
+      } else {
+        msg.textContent = "✗ " + (d.detail || "Unable to initiate MFA enrollment.");
+        msg.className = "login-status-msg error";
+      }
+    });
+
+    document.getElementById("loginMfaConfirmForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const res = await fetch("/api/auth/mfa/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": getCsrfToken() },
+        body: JSON.stringify({ code: document.getElementById("loginMfaConfirmCode").value.trim() })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d.csrf_token) setCsrfToken(d.csrf_token);
+      if (res.ok && d.ok) {
+        msg.textContent = "✓ MFA Enrolled & Verified — Redirecting...";
+        msg.className = "login-status-msg success";
+        setTimeout(() => { window.location.href = "/company/dashboard"; }, 350);
+      } else {
+        msg.textContent = "✗ " + (d.detail || "Invalid TOTP verification code.");
+        msg.className = "login-status-msg error";
       }
     });
 

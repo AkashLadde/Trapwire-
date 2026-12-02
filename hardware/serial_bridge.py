@@ -94,13 +94,40 @@ def ws_url_from_http(http_url):
     return http_url.replace("http://", "ws://").replace("https://", "wss://").rstrip("/") + "/ws/alerts"
 
 
+def _login_session(http_url: str) -> requests.Session:
+    """Authenticate serial relay session via env credentials (TRAPWIRE_RELAY_USER / TRAPWIRE_RELAY_PASS)."""
+    sess = requests.Session()
+    user = os.getenv("TRAPWIRE_RELAY_USER", "").strip()
+    pw = os.getenv("TRAPWIRE_RELAY_PASS", "")
+    if not user or not pw:
+        print("[!] Set TRAPWIRE_RELAY_USER and TRAPWIRE_RELAY_PASS in environment for authenticated stream access.")
+        return sess
+    lp = sess.get(f"{http_url.rstrip('/')}/company/login", timeout=5)
+    import re as _re
+    m = _re.search(r'<meta\s+name="csrf-token"\s+content="([^"]*)"', lp.text)
+    csrf = m.group(1) if m else ""
+    resp = sess.post(
+        f"{http_url.rstrip('/')}/api/login",
+        json={"username": user, "password": pw},
+        headers={"X-CSRF-Token": csrf},
+        timeout=5,
+    )
+    if not resp.ok:
+        print(f"[!] Serial relay login failed: HTTP {resp.status_code}")
+    return sess
+
+
 def run_ws(ser, http_url):
+    sess = _login_session(http_url)
+    cookie_header = "; ".join(f"{k}={v}" for k, v in sess.cookies.get_dict().items())
+
     async def _main():
         url = ws_url_from_http(http_url)
-        print(f"[*] Subscribing to live alert stream {url}")
+        print(f"[*] Subscribing to authenticated live alert stream {url}")
         while True:
             try:
-                async with websockets.connect(url) as ws:
+                extra_headers = {"Cookie": cookie_header, "Origin": http_url.rstrip("/")} if cookie_header else {}
+                async with websockets.connect(url, additional_headers=extra_headers) as ws:
                     print("[+] Alert stream connected. Waiting for threats...")
                     while True:
                         raw = await ws.recv()
@@ -119,13 +146,18 @@ def run_ws(ser, http_url):
 
 
 def run_poll(ser, http_url):
-    """Fallback when the websockets lib isn't installed: poll recent alerts."""
-    print("[*] websockets not installed — polling /api/alerts/recent every 1s")
+    """Fallback when the websockets lib isn't installed: poll authenticated recent alerts."""
+    print("[*] websockets not installed — polling authenticated /api/alerts/recent every 2s")
     seen = set()
-    sess = requests.Session()
+    sess = _login_session(http_url)
     while True:
         try:
-            data = sess.get(f"{http_url}/api/alerts/recent", timeout=3).json()
+            resp = sess.get(f"{http_url}/api/alerts/recent", timeout=3)
+            if resp.status_code == 401:
+                sess = _login_session(http_url)
+                time.sleep(2.0)
+                continue
+            data = resp.json()
             for alert in reversed(data.get("alerts", [])):
                 aid = alert.get("id")
                 if aid in seen:
@@ -137,7 +169,7 @@ def run_poll(ser, http_url):
                     print(f"    -> {line[:80]}")
         except Exception as e:
             print(f"[!] poll error: {e}")
-        time.sleep(1.0)
+        time.sleep(2.0)
 
 
 def main():

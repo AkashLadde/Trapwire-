@@ -1,0 +1,37 @@
+# Isolated Container Deployment for TRAPWIRE Training Honeypot Console (Port 9000)
+# Runs strictly separated from the production Defender Portal (TRAPWIRE_LAB_MODE=0 in app/main).
+# Contains ZERO production MySQL credentials, signing secrets, or operator session stores.
+
+services:
+  honeypot:
+    build:
+      context: .
+      dockerfile: Dockerfile.honeypot
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      TRAPWIRE_ENV: development
+      TRAPWIRE_LAB_MODE: "1"
+      TRAPWIRE_HW: "off"
+      DEFENDER_PORT: "8080"
+      TRAPWIRE_CORS_ORIGINS: ${TRAPWIRE_CORS_ORIGINS:-http://127.0.0.1:8080,http://127.0.0.1:9000}
+      # Optional authenticated telemetry forwarding to Defender:
+      TRAPWIRE_HW_INGEST_TOKEN: ${TRAPWIRE_HW_INGEST_TOKEN:-}
+    ports:
+      - "127.0.0.1:9000:9000"
+    networks:
+      - honeypot_dmz
+
+networks:
+  honeypot_dmz:
+    driver: bridge
+    internal: true

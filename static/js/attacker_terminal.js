@@ -158,6 +158,12 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
   // Helper: Sleep
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  function escHtml(s) {
+    const d = document.createElement("div");
+    d.textContent = s === null || s === undefined ? "" : String(s);
+    return d.innerHTML;
+  }
+
   // Helper: Scroll terminal to bottom
   function scrollToBottom() {
     if (terminalBody) {
@@ -189,7 +195,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
     printLine("│  OFFENSIVE SECURITY PENTEST WORKSTATION — TRAPWIRE 2026.4              │", "error");
     printLine("│  Autonomous Exploit Lab, Vulnerability Assessment & Deception Research │", "dim");
     printLine("└────────────────────────────────────────────────────────────────────────┘", "cyan");
-    printLine("Target Company Host: <b style='color:#00e5ff;'>" + API_BASE + "</b> (Admin Security Center)", "info");
+    printLine("Target Company Host: <b style='color:#00e5ff;'>" + escHtml(API_BASE) + "</b> (Admin Security Center)", "info");
     printLine("Type <b style='color:#ff003b;'>help</b> for offensive commands, or click any file/tool in the sidebar.", "cyan");
     printLine("");
   }
@@ -286,25 +292,25 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
     status: async () => {
       printLine("<b style='color:#00e5ff;'>TRAPWIRE PENTEST CONSOLE STATUS & TELEMETRY</b>", "cyan");
       printLine("┌─────────────────────────────────────────────────────────────┐", "dim");
-      printLine(`│ Target Host:        ${(API_BASE + " (TrapWire Admin)").padEnd(40)}│`, "info");
-      printLine(`│ VPN Circuit:        ${(state.vpnConnected ? state.vpnNode + " [SPOOFED]" : "DISCONNECTED (Direct)").padEnd(40)}│`, state.vpnConnected ? "cyan" : "dim");
-      printLine(`│ Apparent Source IP: ${state.apparentIp.padEnd(40)}│`, "info");
+      printLine(`│ Target Host:        ${escHtml((API_BASE + " (TrapWire Admin)").padEnd(40))}│`, "info");
+      printLine(`│ VPN Circuit:        ${escHtml((state.vpnConnected ? state.vpnNode + " [SPOOFED]" : "DISCONNECTED (Direct)").padEnd(40))}│`, state.vpnConnected ? "cyan" : "dim");
+      printLine(`│ Apparent Source IP: ${escHtml(state.apparentIp.padEnd(40))}│`, "info");
       printLine(`│ Authenticated:      ${(state.isAuthenticated ? "YES (admin)" : "NO (Anonymous)").padEnd(40)}│`, state.isAuthenticated ? "success" : "dim");
       printLine(`│ Session Security:   ${(state.isSuspicious ? "SUSPICIOUS [FLAGGED & ISOLATED]" : "STANDARD").padEnd(40)}│`, state.isSuspicious ? "error" : "info");
       printLine(`│ Honeypot Defense:   ${(state.honeypotActive ? "ACTIVE — DECOY DATASET SERVED" : "ARMED").padEnd(40)}│`, state.honeypotActive ? "error" : "warning");
       printLine(`│ Canary Tracking:    ${(state.canaryArmed ? "ARMED — BEACON READY" : "TRIGGERED / ATTRIBUTED").padEnd(40)}│`, state.canaryArmed ? "warning" : "error");
-      printLine(`│ Active Incident ID: ${state.incidentId.padEnd(40)}│`, state.incidentId !== "NONE" ? "error" : "dim");
+      printLine(`│ Active Incident ID: ${escHtml(state.incidentId.padEnd(40))}│`, state.incidentId !== "NONE" ? "error" : "dim");
       printLine("└─────────────────────────────────────────────────────────────┘", "dim");
     },
 
     whoami: async () => {
       const user = sessionStorage.getItem("kali_user") || "root";
-      printLine(`${user}@kali (uid=1000 gid=1000 groups=1000(kali),27(sudo))`, "info");
+      printLine(`${escHtml(user)}@kali (uid=1000 gid=1000 groups=1000(kali),27(sudo))`, "info");
       printLine("Workstation: KALI-OFFSEC-WORKSTATION-01 [OffSec Audit Terminal]", "dim");
     },
 
     pwd: async () => {
-      printLine(state.currentDir === "root" ? "/home/kali/workspace" : `/home/kali/workspace/${state.currentDir}`, "info");
+      printLine(state.currentDir === "root" ? "/home/kali/workspace" : `/home/kali/workspace/${escHtml(state.currentDir)}`, "info");
     },
 
     ls: async () => {
@@ -344,7 +350,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       } else if (VIRTUAL_FS[target]) {
         state.currentDir = target;
       } else {
-        printLine(`bash: cd: ${target}: No such file or directory`, "error");
+        printLine(`bash: cd: ${escHtml(target)}: No such file or directory`, "error");
         return;
       }
       updateUIState();
@@ -372,13 +378,13 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       if (fileObj) {
         printLine(fileObj.content, fileObj.type === "encrypted" ? "error" : "info");
       } else {
-        printLine(`cat: ${filename}: No such file or directory`, "error");
+        printLine(`cat: ${escHtml(filename)}: No such file or directory`, "error");
       }
     },
 
     scan: async () => {
       if (typeof window.playBeepSound === "function") window.playBeepSound();
-      printLine("<span class='term-tag tag-scan'>[SCAN]</span> Initializing target reconnaissance on " + API_BASE + "...", "purple");
+      printLine("<span class='term-tag tag-scan'>[SCAN]</span> Initializing target reconnaissance on " + escHtml(API_BASE) + "...", "purple");
       
       // Send telemetry to company server
       if (typeof window.notifyCompanyServer === "function") {
@@ -431,7 +437,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
           { name: "Simulated Relay 1 (TEST-NET-1)", ip: "192.0.2.12" },
           { name: "Simulated Relay 2 (TEST-NET-2)", ip: "198.51.100.88" },
           { name: "Simulated Relay 3 (TEST-NET-3)", ip: "203.0.113.5" },
-          { name: `${node} (Simulated Exit)`, ip: "198.51.100.45" }
+          { name: `${escHtml(node)} (Simulated Exit)`, ip: "198.51.100.45" }
         ];
 
         for (let i = 0; i < hops.length; i++) {
@@ -443,7 +449,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
         state.vpnNode = node.toUpperCase();
         state.apparentIp = `198.51.100.45 (${node})`;
 
-        printLine(`<span class='term-tag tag-success'>[+]</span> VPN Circuit established! Apparent IP: <b>${state.apparentIp}</b>`, "success");
+        printLine(`<span class='term-tag tag-success'>[+]</span> VPN Circuit established! Apparent IP: <b>${escHtml(state.apparentIp)}</b>`, "success");
         printLine("<span class='term-tag tag-warn'>[!]</span> NOTE: VPN spoofing is cosmetic only. Real connecting IP remains visible to server.", "warning");
 
         if (stepVpn) {
@@ -459,8 +465,8 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
         updateUIState();
       } else {
         printLine(`<span class='term-tag tag-vpn'>[VPN]</span> Status: ${state.vpnConnected ? "CONNECTED" : "DISCONNECTED"}`, "info");
-        printLine(`  Relay: ${state.vpnNode}`, "dim");
-        printLine(`  Apparent IP: ${state.apparentIp}`, "dim");
+        printLine(`  Relay: ${escHtml(state.vpnNode)}`, "dim");
+        printLine(`  Apparent IP: ${escHtml(state.apparentIp)}`, "dim");
       }
     },
 
@@ -511,8 +517,8 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       if (typeof window.playAlarmSound === "function") window.playAlarmSound();
 
       printLine("<span class='term-tag tag-error'>[BRUTEFORCE]</span> Initializing automated credential attack module...", "error");
-      printLine(`[+] Target: TRAPWIRE Admin Portal (${API_BASE})`, "cyan");
-      printLine(`[+] Target Username: <b>${username}</b>`, "cyan");
+      printLine(`[+] Target: TRAPWIRE Admin Portal (${escHtml(API_BASE)})`, "cyan");
+      printLine(`[+] Target Username: <b>${escHtml(username)}</b>`, "cyan");
       printLine(`[*] Loading attack candidate wordlist (${state.wordlist.length} entries)...`, "info");
       printLine("");
 
@@ -565,8 +571,8 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
             printLine("╔═══════════════════════════════════════════════════════════════╗", "success");
             printLine("║                CRITICAL CREDENTIAL MATCH FOUND                ║", "success");
             printLine("╠═══════════════════════════════════════════════════════════════╣", "success");
-            printLine(`║  USERNAME: ${username.padEnd(49)}║`, "success");
-            printLine(`║  PASSWORD: ${pw.padEnd(49)}║`, "success");
+            printLine(`║  USERNAME: ${escHtml(username.padEnd(49))}║`, "success");
+            printLine(`║  PASSWORD: ${escHtml(pw.padEnd(49))}║`, "success");
             printLine(`║  STATUS:   AUTHENTICATION GRANTED                            ║`, "success");
             printLine("╚═══════════════════════════════════════════════════════════════╝", "success");
             printLine("");
@@ -577,7 +583,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
               printLine("  [!] Session classified as: <b style='color:#ef4444;'>SUSPICIOUS (ISOLATED)</b>", "error");
               printLine("  [+] Honeypot Deception Engine activated: Decoy customer dataset deployed.", "cyan");
               printLine("  [+] Embedded Canary Tracking Tokens ARMED.", "cyan");
-              printLine(`  [!] Incident recorded on company defender console: <b>${state.incidentId}</b>`, "error");
+              printLine(`  [!] Incident recorded on company defender console: <b>${escHtml(state.incidentId)}</b>`, "error");
             }
 
             if (stepAuth) {
@@ -625,8 +631,8 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       if (typeof window.playAlarmSound === "function") window.playAlarmSound();
 
       printLine("<span class='term-tag tag-error'>[HYDRA]</span> Hydra v9.5 (c) 2026 by van Hauser/THC &amp; David Maciejak - Pentest Lab", "error");
-      printLine(`[DATA] attacking <b>${service}://${host}</b> - login "<b>${login}</b>" - pass source "<b>${passSource}</b>"`, "cyan");
-      printLine("<span class='term-tag tag-warn'>[*]</span> Lab routing note: engagement scoped to TRAPWIRE demo portal (" + API_BASE + "). No external host contacted.", "warning");
+      printLine(`[DATA] attacking <b>${escHtml(service)}://${escHtml(host)}</b> - login "<b>${escHtml(login)}</b>" - pass source "<b>${escHtml(passSource)}</b>"`, "cyan");
+      printLine("<span class='term-tag tag-warn'>[*]</span> Lab routing note: engagement scoped to TRAPWIRE demo portal (" + escHtml(API_BASE) + "). No external host contacted.", "warning");
       await sleep(250);
       printLine("[DATA] max 8 tasks per 1 server, overall 8 tasks, 8 login tries, ~1 try per task", "dim");
       await sleep(200);
@@ -642,23 +648,23 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       const payload = args.length ? args.join(" ") : "-1 UNION SELECT id, username, password, role FROM lab_users-- ";
       if (typeof window.playAlarmSound === "function") window.playAlarmSound();
       printLine("<span class='term-tag tag-error'>[SQLi]</span> Launching REAL SQL Injection against the decoy lab DB...", "error");
-      printLine(`[+] Target Endpoint: <code>GET ${API_BASE}/lab/shop/product?id=...</code>`, "cyan");
-      printLine(`[+] Injection Payload: <b style="color:#f87171;">${payload}</b>`, "error");
+      printLine(`[+] Target Endpoint: <code>GET ${escHtml(API_BASE)}/lab/shop/product?id=...</code>`, "cyan");
+      printLine(`[+] Injection Payload: <b style="color:#f87171;">${escHtml(payload)}</b>`, "error");
       try {
         const res = await fetch(`${API_BASE}/lab/shop/product?id=${encodeURIComponent(payload)}`);
         const data = await res.json();
-        printLine(`[*] Query the server really executed: <code>${data.executed_query}</code>`, "dim");
-        if (data.error) printLine(`[!] Database error returned by the server: ${data.error}`, "warning");
+        printLine(`[*] Query the server really executed: <code>${escHtml(data.executed_query || "")}</code>`, "dim");
+        if (data.error) printLine(`[!] Database error returned by the server: ${escHtml(data.error)}`, "warning");
         const rows = data.results || [];
         if (rows.length) {
           printLine(`<span class='term-tag tag-success'>[+]</span> <b>REAL EXTRACTION - ${rows.length} row(s) returned by the server:</b>`, "success");
-          rows.forEach((r) => printLine(`    ${JSON.stringify(r)}`, "success"));
+          rows.forEach((r) => printLine(`    ${escHtml(JSON.stringify(r))}`, "success"));
           printLine("<span class='term-tag tag-warn'>[!]</span> These are DECOY lab_users rows. The defender detected this extraction SERVER-SIDE - check the SOC dashboard (this console sent no announcement).", "warning");
         } else {
           printLine("[*] No rows returned. Tip: try <b>sqli 1 OR 1=1</b> or run plain <b>sqli</b> for the UNION extraction.", "info");
         }
       } catch (err) {
-        printLine(`[!] Request failed: ${err}`, "error");
+        printLine(`[!] Request failed: ${escHtml(err && err.message ? err.message : err)}`, "error");
       }
     },
 
@@ -677,7 +683,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       const payload = args.length ? args.join(" ") : "<script>alert('TRAPWIRE-STORED-XSS')</script>";
       if (typeof window.playBeepSound === "function") window.playBeepSound();
       printLine("<span class='term-tag tag-warn'>[XSS]</span> Planting REAL Stored-XSS payload in the decoy shop reviews...", "warning");
-      printLine(`[+] Payload: <b style="color:#f59e0b;">${payload}</b>`, "warning");
+      printLine(`[+] Payload: <b style="color:#f59e0b;">${escHtml(payload)}</b>`, "warning");
       try {
         const res = await fetch(`${API_BASE}/lab/shop/review`, {
           method: "POST",
@@ -687,14 +693,14 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
         const data = await res.json();
         if (data.ok) {
           printLine("<span class='term-tag tag-success'>[+]</span> Payload STORED on the server (decoy review DB).", "success");
-          printLine(`[*] Now open this page - the payload executes there for real: <b>${API_BASE}${data.view_at}</b>`, "cyan");
-          printLine(`[*] Reflected variant: <b>${API_BASE}/lab/shop/search-page?q=${encodeURIComponent(payload)}</b>`, "cyan");
+          printLine(`[*] Now open this page - the payload executes there for real: <b>${escHtml(API_BASE + (data.view_at || ""))}</b>`, "cyan");
+          printLine(`[*] Reflected variant: <b>${escHtml(API_BASE)}/lab/shop/search-page?q=${escHtml(encodeURIComponent(payload))}</b>`, "cyan");
           printLine("<span class='term-tag tag-warn'>[!]</span> The defender flagged the planting SERVER-SIDE - check the SOC dashboard.", "warning");
         } else {
-          printLine(`[!] Server response: ${JSON.stringify(data)}`, "error");
+          printLine(`[!] Server response: ${escHtml(JSON.stringify(data))}`, "error");
         }
       } catch (err) {
-        printLine(`[!] Request failed: ${err}`, "error");
+        printLine(`[!] Request failed: ${escHtml(err && err.message ? err.message : err)}`, "error");
       }
     },
 
@@ -703,20 +709,19 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       // endpoint using path traversal and prints the server's real reply.
       // Traversal is clamped inside the decoy lab sandbox.
       const targetPath = args[0] || "../secrets/.env";
-      const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       if (typeof window.playBeepSound === "function") window.playBeepSound();
       printLine("<span class='term-tag tag-warn'>[PATH-TRAVERSAL]</span> Sending REAL traversal request to the decoy lab...", "warning");
-      printLine(`[+] Target: <code>GET ${API_BASE}/lab/files/download?name=${targetPath}</code>`, "cyan");
+      printLine(`[+] Target: <code>GET ${escHtml(API_BASE)}/lab/files/download?name=${escHtml(targetPath)}</code>`, "cyan");
       try {
         const res = await fetch(`${API_BASE}/lab/files/download?name=${encodeURIComponent(targetPath)}`);
         const text = await res.text();
         printLine(`[*] Server responded HTTP ${res.status}:`, "info");
-        printLine(`<pre>${esc(text.slice(0, 900))}</pre>`, res.ok ? "success" : "error");
+        printLine(`<pre>${escHtml(text.slice(0, 900))}</pre>`, res.ok ? "success" : "error");
         if (res.ok && targetPath.includes("secrets")) {
           printLine("<span class='term-tag tag-warn'>[!]</span> Decoy secret file served - it contains only planted honeytokens. Defender flagged this SERVER-SIDE.", "warning");
         }
       } catch (err) {
-        printLine(`[!] Request failed: ${err}`, "error");
+        printLine(`[!] Request failed: ${escHtml(err && err.message ? err.message : err)}`, "error");
       }
     },
 
@@ -729,9 +734,9 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
         try {
           const res = await fetch(`${API_BASE}/lab/api/customers/${i}`);
           const data = await res.json();
-          printLine(`  [${i}] HTTP ${res.status} -> ${JSON.stringify(data)}`, "success");
+          printLine(`  [${i}] HTTP ${res.status} -> ${escHtml(JSON.stringify(data))}`, "success");
         } catch (err) {
-          printLine(`  [${i}] request failed: ${err}`, "error");
+          printLine(`  [${i}] request failed: ${escHtml(err && err.message ? err.message : err)}`, "error");
         }
         await sleep(150);
       }
@@ -749,17 +754,16 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
         defaultTarget = `http://127.0.0.1${portPart}/lab/internal/metadata`;
       } catch (e) {}
       const target = args[0] || defaultTarget;
-      const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       if (typeof window.playBeepSound === "function") window.playBeepSound();
       printLine("<span class='term-tag tag-warn'>[SSRF]</span> Asking the server to fetch a URL on our behalf...", "warning");
-      printLine(`[+] URL: <code>${target}</code>`, "cyan");
+      printLine(`[+] URL: <code>${escHtml(target)}</code>`, "cyan");
       try {
         const res = await fetch(`${API_BASE}/lab/fetch?url=${encodeURIComponent(target)}`);
         const text = await res.text();
         printLine(`[*] Server responded HTTP ${res.status}:`, "info");
-        printLine(`<pre>${esc(text.slice(0, 900))}</pre>`, res.ok ? "success" : "error");
+        printLine(`<pre>${escHtml(text.slice(0, 900))}</pre>`, res.ok ? "success" : "error");
       } catch (err) {
-        printLine(`[!] Request failed: ${err}`, "error");
+        printLine(`[!] Request failed: ${escHtml(err && err.message ? err.message : err)}`, "error");
       }
     },
 
@@ -818,13 +822,13 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
             const cty = city.padEnd(12);
             const st = (o.status || "Delivered").padEnd(13);
             const ph = o.phone_display || o.phone || "Protected";
-            printLine(`${id}${name}${cty}${st}${ph}`, "info");
+            printLine(escHtml(`${id}${name}${cty}${st}${ph}`), "info");
           });
         } else {
           printLine("  (No customer order records found on Company Dashboard)", "dim");
         }
       } catch (e) {
-        printLine(`  [!] Failed to fetch live orders: ${e.message}`, "error");
+        printLine(`  [!] Failed to fetch live orders: ${escHtml(e && e.message ? e.message : e)}`, "error");
       }
       printLine("─────────────────────────────────────────────────────────────────────────────", "dim");
       printLine("Use <b>export data</b> to dump full cryptographic export package.", "warning");
@@ -920,7 +924,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
       printLine("<span class='term-tag tag-success'>[+]</span> <b>DATA EXFILTRATION ACQUIRED</b>", "success");
       printLine(`<span class='term-tag tag-info'>[+]</span> RECORDS: ${recCount}`, "info");
       printLine("<span class='term-tag tag-honey'>[+]</span> <b>HONEYPOT TRIGGER: ACTIVE</b> (Sensitive IDs salted SHA-256 hashed &amp; canary-tracked)", "error");
-      printLine(`<span class='term-tag tag-warn'>[+]</span> INCIDENT ID: <b>${state.incidentId}</b>`, "warning");
+      printLine(`<span class='term-tag tag-warn'>[+]</span> INCIDENT ID: <b>${escHtml(state.incidentId)}</b>`, "warning");
       printLine("<span class='term-tag tag-error'>[!]</span> <b>DEFENDER ALERT: GENERATED</b> (Logged to Company Security Center & DPB Registry)", "error");
       printLine("");
 
@@ -968,12 +972,6 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
 
   // --- Input Command Handling ---
 
-  function escHtml(s) {
-    const d = document.createElement("div");
-    d.textContent = s === null || s === undefined ? "" : String(s);
-    return d.innerHTML;
-  }
-
   async function handleCommand(cmdRaw) {
     const cmd = cmdRaw.trim();
     if (!cmd) return;
@@ -1001,7 +999,7 @@ d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592 : TestPhrase#02
     } else if (COMMANDS[primary]) {
       await COMMANDS[primary](args);
     } else {
-      printLine(`bash: command not found: ${primary}. Type <b style="color:#00e5ff;">help</b> for available commands.`, "error");
+      printLine(`bash: command not found: ${escHtml(primary)}. Type <b style="color:#00e5ff;">help</b> for available commands.`, "error");
     }
   }
 

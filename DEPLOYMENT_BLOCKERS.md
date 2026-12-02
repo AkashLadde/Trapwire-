@@ -1,0 +1,14 @@
+# TRAPWIRE — Active Deployment & Verification Blockers
+
+This register lists every remaining technical, infrastructure, and operational blocker separating the hardened branch (`security/production-hardening`) from validated production cutover.
+
+---
+
+| Blocker ID | Severity | Blocker Description | Concrete Evidence | Resolution Owner & Required Action |
+|---|---|---|---|---|
+| **BLK-01** | **High** | **Live MySQL 8.0 Integration Suite Unverified Locally** | Workstation lacks `mysql`/`mysqld` (`port_3306_connect_ex: 10035`) and OS admin privileges (`is_admin=False`); `pytest -v -rs test_mysql_integration.py` exited `5` (`SKIPPED`). | Run `.github/workflows/security.yml` `mysql-integration` job against real `mysql:8.0` and verify against managed staging MySQL with `MYSQL_SSL_CA`. |
+| **BLK-02** | **High** | **Render Production Database & Secrets Not Provisioned** | `render.yaml` marks `MYSQL_HOST/USER/PASSWORD/DATABASE/SSL_CA`, `TRAPWIRE_SECRET`, `TRAPWIRE_HASH_SALT`, `TRAPWIRE_MFA_KEY`, `TRAPWIRE_ALLOWED_HOSTS`, `TRAPWIRE_CORS_ORIGINS`, `TRAPWIRE_TRUSTED_PROXIES` as `sync: false`. Main app fails closed (`DatabaseUnavailableError`) in prod without them. | Operator must provision Managed MySQL + TLS CA and inject generated secrets into Render dashboard before deploy. |
+| **BLK-03** | **High** | **Docker Runtime Build, Compose Networking & Trivy Scan Unverified Locally** | `docker=MISSING`, `trivy=MISSING`, `wsl` not installed (`wsl_status_exit=50`), `is_admin=False`. `docker-compose.honeypot.yml` `internal: true` + `ports` behavior untested on live Docker Engine. | Execute `container-scan` job in GitHub Actions (`.github/workflows/security.yml`) and test `docker compose -f docker-compose.honeypot.yml` in Linux/CI staging. |
+| **BLK-04** | **Medium** | **Full-History `Gitleaks` Scanner Not Run Locally** | `gitleaks=MISSING` locally. Custom Python secret scan confirms legacy secrets remain in pre-hardening git history (`91d52c271b`–`5022818`). | Run `secret-scan` CI job (`gitleaks/gitleaks-action@v2`), complete secret rotation (`SECRET_ROTATION_PLAN.md`), and optionally rewrite pre-hardening git history before public release. |
+| **BLK-05** | **Medium** | **Physical ESP32 / Raspberry Pi Hardware Nodes Not Attached** | Tests exercised virtual hardware mock and HTTP device-token unit/integration flows only (`TRAPWIRE_HW=off`); no physical ESP32/Pi or serial COM hardware tested live. | Register live nodes via `/api/hardware/devices`, configure `TRAPWIRE_HW_DEVICE_ID` & `TRAPWIRE_HW_DEVICE_TOKEN`, and verify `/api/hardware/telemetry` & `/api/hardware/heartbeat` against hardware. |
+| **BLK-06** | **Low** | **Pre-Deploy Smoke Test & Render Rollout Approval Pending** | Production URL `https://trapwire-e573.onrender.com/` untouched by non-merge/non-deploy guardrails. | Explicit user/owner approval required to merge `security/production-hardening` -> `main` and trigger Render deploy + post-deploy smoke verification. |

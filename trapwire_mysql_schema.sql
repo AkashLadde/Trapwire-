@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   `last_login_at` DOUBLE,
   `password_changed_at` DOUBLE,
   `must_rotate_password` TINYINT(1) DEFAULT 0,
+  `last_totp_step` BIGINT DEFAULT 0,
   `created_by` VARCHAR(128),
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -151,7 +152,9 @@ CREATE TABLE IF NOT EXISTS `sessions` (
   `last_seen_at` DOUBLE NOT NULL,
   `expires_at` DOUBLE NOT NULL,
   `revoked_at` DOUBLE DEFAULT NULL,
-  `revoked_reason` VARCHAR(128)
+  `revoked_reason` VARCHAR(128),
+  INDEX `idx_sessions_user` (`user_id`, `revoked_at`, `expires_at`),
+  CONSTRAINT `fk_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 10. Single-Use Time-Limited Verification & Password Reset Tokens
@@ -162,10 +165,12 @@ CREATE TABLE IF NOT EXISTS `security_tokens` (
   `created_at` DOUBLE NOT NULL,
   `expires_at` DOUBLE NOT NULL,
   `used_at` DOUBLE DEFAULT NULL,
-  `requested_ip` VARCHAR(64)
+  `requested_ip` VARCHAR(64),
+  INDEX `idx_sec_tokens_user` (`user_id`, `purpose`),
+  CONSTRAINT `fk_sec_tokens_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 11. Security & Compliance Audit Logs
+-- 11. Tamper-Evident Security & Compliance Audit Logs (Hash Chained)
 CREATE TABLE IF NOT EXISTS `audit_logs` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `correlation_id` VARCHAR(64),
@@ -177,7 +182,11 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
   `outcome` VARCHAR(32) NOT NULL,
   `ip_address` VARCHAR(64),
   `details_json` TEXT,
-  `created_at` DOUBLE NOT NULL
+  `prev_hash` VARCHAR(64),
+  `entry_hash` VARCHAR(64),
+  `created_at` DOUBLE NOT NULL,
+  INDEX `idx_audit_created` (`created_at`),
+  INDEX `idx_audit_event` (`event_type`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 12. Canary Token Registry (CSPRNG + TTL + Revocation)
@@ -192,14 +201,48 @@ CREATE TABLE IF NOT EXISTS `canary_tokens` (
   `last_hit_at` DOUBLE DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 13. Rate-Limit Violation Telemetry
+-- 13. Rate-Limit Violation Telemetry & Shared Sliding-Window Hits
 CREATE TABLE IF NOT EXISTS `rate_limit_events` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `bucket` VARCHAR(64) NOT NULL,
   `client_key` VARCHAR(128) NOT NULL,
   `ip_address` VARCHAR(64),
   `endpoint` VARCHAR(128),
-  `created_at` DOUBLE NOT NULL
+  `created_at` DOUBLE NOT NULL,
+  INDEX `idx_rl_events_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `rate_limit_hits` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `bucket` VARCHAR(64) NOT NULL,
+  `client_key` VARCHAR(128) NOT NULL,
+  `created_at` DOUBLE NOT NULL,
+  INDEX `idx_rl_hits_lookup` (`bucket`, `client_key`, `created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 14. Per-Device Hardware Credentials & Replay-Protection Nonces
+CREATE TABLE IF NOT EXISTS `hardware_devices` (
+  `device_id` VARCHAR(64) PRIMARY KEY,
+  `device_name` VARCHAR(128) NOT NULL,
+  `org_id` VARCHAR(64) DEFAULT 'default',
+  `token_hash` VARCHAR(64) NOT NULL,
+  `token_prefix` VARCHAR(16),
+  `status` VARCHAR(24) DEFAULT 'ACTIVE',
+  `allowed_ip` VARCHAR(64) DEFAULT '',
+  `last_seen_at` DOUBLE DEFAULT NULL,
+  `created_by` VARCHAR(128),
+  `created_at` DOUBLE NOT NULL,
+  `rotated_at` DOUBLE DEFAULT NULL,
+  `revoked_at` DOUBLE DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `hardware_nonces` (
+  `nonce_hash` VARCHAR(64) PRIMARY KEY,
+  `device_id` VARCHAR(64) NOT NULL,
+  `created_at` DOUBLE NOT NULL,
+  `expires_at` DOUBLE NOT NULL,
+  INDEX `idx_hw_nonces_exp` (`device_id`, `expires_at`),
+  CONSTRAINT `fk_hw_nonces_dev` FOREIGN KEY (`device_id`) REFERENCES `hardware_devices`(`device_id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 14. DPDP Data Principal Rights & Governance Requests
