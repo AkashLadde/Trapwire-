@@ -251,8 +251,8 @@ jobs:
 
           # 3. Confirm honeypot image has zero database.py/auth.py/prod secrets baked in
           docker run --rm --entrypoint python trapwire-honeypot:ci-scan -c "import os; assert not os.path.exists('app/database.py') and not os.path.exists('app/auth.py')"
-          st_paths=$(docker run --rm --entrypoint sh trapwire:ci-scan -c "find /usr /root /home /app -iname '*setuptools*' 2>/dev/null | head -n 40 | tr '\n' ' '" || true)
-          echo "::notice title=Container setuptools paths::$st_paths"
+          st_hits=$(docker run --rm --entrypoint sh trapwire:ci-scan -c "grep -rn '70\.3\.0' /usr /var /etc /root /app 2>/dev/null | head -n 15 | tr '\n' ' '" || true)
+          echo "::notice title=Grep 70.3.0 in container::$st_hits"
       - name: Run Trivy Filesystem & Container Vulnerability Scans + SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -298,16 +298,17 @@ jobs:
               data = json.load(open(rpt))
               for r in data.get("Results", []):
                   tgt = r.get("Target", "")
-                  pkg_map = {p.get("ID", ""): p.get("FilePath", "") for p in (r.get("Packages") or [])}
+                  st_pkgs = [p for p in (r.get("Packages") or []) if "setuptools" in str(p).lower()]
+                  if st_pkgs:
+                      print(f"::notice title=Trivy Packages ({rpt})::{json.dumps(st_pkgs)[:500]}")
                   for v in r.get("Vulnerabilities", []) or []:
                       pkg = v.get("PkgName", "")
                       inst = v.get("InstalledVersion", "")
                       fix = v.get("FixedVersion", "")
                       vid = v.get("VulnerabilityID", "")
                       sev = v.get("Severity", "")
-                      ppath = v.get("PkgPath") or pkg_map.get(v.get("PkgID", ""), "")
-                      layer = (v.get("Layer") or {}).get("CreatedBy", "")[:120]
-                      msg = f"{rpt} | {tgt} | {pkg}=={inst} path={ppath} fix={fix} | {vid} ({sev}) | layer={layer}"
+                      meta = json.dumps({k: v.get(k) for k in ("PkgID", "PkgIdentifier", "Layer", "DataSource")})
+                      msg = f"{rpt} | {tgt} | {pkg}=={inst} fix={fix} | {vid} ({sev}) | {meta}"
                       print(f"::error title=Trivy {sev}::{msg}")
                       hits.append(msg)
           print(f"Total fixable CRITICAL/HIGH image CVEs (prod+honeypot): {len(hits)}")
